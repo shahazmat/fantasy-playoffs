@@ -4,6 +4,12 @@ import { buildBase, currentOrder, clinchStatus, scoringModel, simulate, remainin
 
 const SIMS = 10000;
 const $ = id => document.getElementById(id);
+// The tracker's root: <body> on its own page, <div class="pr embedded"> inside another site.
+const root = document.querySelector('.pr') || document.body;
+const embedded = root.classList.contains('embedded');
+// A host site can keep managers off the page (data-hide-managers): no Sleeper
+// display names or avatars, only team names.
+const hideManagers = root.hasAttribute('data-hide-managers');
 const params = new URLSearchParams(location.search);
 const leagueId = params.get('league') || DEFAULT_LEAGUE_ID;
 const storeKey = `fp:myteam:${leagueId}`;
@@ -98,6 +104,9 @@ async function load() {
     const playoffs = { ...raw.playoffs, ...(ov.playoffs || {}) };
     const shitBowl = { ...playoffs, firstRound: null, ...(ov.shitBowl || {}) };
     const league = { ...raw, displayName: ov.displayName || raw.name, playoffs, shitBowl };
+    if (hideManagers) {
+      league.teams = league.teams.map(t => ({ ...t, name: t.teamName || `Team ${t.id}`, owner: '', avatar: null }));
+    }
     const base = buildBase(league);
     const races = {
       playoffs: { cfg: playoffs, cur: currentOrder(league, base, 1), clinch: clinchStatus(league, base, 1) },
@@ -130,7 +139,7 @@ async function load() {
 
 function renderStatic() {
   const { league } = state;
-  document.title = `${league.displayName} · Playoff Race`;
+  if (!embedded) document.title = `${league.displayName} · Playoff Race`;
   $('league-name').textContent = league.displayName;
   const img = $('league-avatar');
   if (league.avatar) { img.src = league.avatar; img.hidden = false; }
@@ -142,7 +151,7 @@ function renderStatic() {
 }
 
 function renderAll() {
-  document.documentElement.dataset.race = raceKey;
+  root.dataset.race = raceKey;
   for (const a of document.querySelectorAll('#race-toggle a')) a.setAttribute('aria-selected', String(a.dataset.race === raceKey));
   renderHeader();
   renderSummary();
@@ -232,7 +241,7 @@ function renderPicture() {
     rows += `<tr class="${cls}">
       <td class="seed c ${r < cfg.teams ? 'in' : ''}">${r + 1}</td>
       <td class="l"><div class="team">${avatar(t)}<div><div class="nm">${esc(t.name)}${badge(st, race)}${also}</div>
-        <div class="ow">${esc(t.owner)}${note ? ` · <span class="tb">${esc(note)}</span>` : ''}</div></div></div></td>
+        <div class="ow">${[t.owner && esc(t.owner), note && `<span class="tb">${esc(note)}</span>`].filter(Boolean).join(' · ')}</div></div></div></td>
       ${hasDivs ? `<td class="l muted">${esc(divName(t.divisionId))}</td>` : ''}
       <td><b>${record(d)}</b></td>
       ${hasDivs ? `<td>${d.dt ? `${d.dw}-${d.dl}-${d.dt}` : `${d.dw}-${d.dl}`}</td>` : ''}
@@ -276,13 +285,13 @@ function renderBracket() {
   })();
   const row = s => {
     const i = cur.order[s - 1], t = league.teams[i];
-    return `<div class="row ${isMe(i) ? 'me' : ''}"><span class="sd">${s}</span>${avatar(t, 'sm')}<span class="nm">${esc(t.name)}</span><span class="rc">${record(base.display[i])}</span></div>`;
+    return `<div class="slot ${isMe(i) ? 'me' : ''}"><span class="sd">${s}</span>${avatar(t, 'sm')}<span class="nm">${esc(t.name)}</span><span class="rc">${record(base.display[i])}</span></div>`;
   };
   const wk = league.playoffs.startWeek;
   const label = race.dir > 0 ? 'Wild card' : 'Shit Bowl round 1';
   let html = '';
   for (let s = 1; s <= cfg.byes; s++) {
-    html += `<div class="match bye"><div class="hd">Week ${wk} · Bye</div>${row(s)}<div class="row tbd">Plays the lowest remaining seed in week ${wk + 1}</div></div>`;
+    html += `<div class="match bye"><div class="hd">Week ${wk} · Bye</div>${row(s)}<div class="slot tbd">Plays the lowest remaining seed in week ${wk + 1}</div></div>`;
   }
   for (const [a, b] of pairs) html += `<div class="match"><div class="hd">Week ${wk} · ${label}</div>${row(a)}${row(b)}</div>`;
   $('bracket').innerHTML = html;

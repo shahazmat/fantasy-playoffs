@@ -9,7 +9,7 @@
 //   liveWeek,               // week currently being played (or null)
 //   medianGame,             // true if teams also play the weekly median
 //   divisions: [{ id, name }],
-//   teams: [{ id, name, owner, avatar, divisionId }],
+//   teams: [{ id, name, teamName, owner, avatar, divisionId }],  // teamName: null if unset; name falls back to the owner
 //   games: [{ week, a, b, aPts, bPts, status: 'final'|'live'|'upcoming' }],
 //   weekScores: { [week]: { [teamId]: pts } },   // final weeks only
 //   playoffs: { teams, byes, startWeek, divisionWinnersSeeded }
@@ -62,6 +62,7 @@ export async function loadSleeperLeague(leagueId) {
       return {
         id: r.roster_id,
         name: (u?.metadata?.team_name || u?.display_name || `Team ${r.roster_id}`).trim(),
+        teamName: u?.metadata?.team_name?.trim() || null,
         owner: u?.display_name || '',
         avatar: avatarUrl(u),
         divisionId: divisions.length > 1 ? r.settings?.division ?? null : null,
