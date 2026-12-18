@@ -283,7 +283,7 @@ function renderMine() {
     const mine = g.a === id ? 'A' : 'B';
     const opp = team(mine === 'A' ? g.b : g.a);
     const my = g[`score${mine}`], their = g[`score${mine === 'A' ? 'B' : 'A'}`];
-    if (my != null) {
+    if (my != null && (g.decided || my || their)) {
       const verb = g.decided ? (my > their ? 'beat' : my < their ? 'lost to' : 'tied with') : (my > their ? 'leading' : my < their ? 'trailing' : 'level with');
       text += ` · week ${g.week}: ${verb} ${esc(opp.name)} ${pts(my)}–${pts(their)}`;
     } else text += ` · week ${g.week} vs ${esc(opp.name)}`;
@@ -434,7 +434,7 @@ function renderSeeds() {
 function renderNotes() {
   $('notes').innerHTML = `<h3>How it works</h3>
     <ul>
-      <li>Seeds come from the final regular-season standings, with the constitution's tiebreakers (Art. VI). Two tied teams: head-to-head, then division record if they share a division, then Breakdown (the all-play record). Three or more: division record if all share a division, otherwise straight to Breakdown. The Shit Bowl uses the inverse of each step.</li>
+      <li>Seeds come from the final regular-season standings, with the constitution's tiebreakers (Art. VI). Two tied teams: head-to-head, then division record if they share a division, then Breakdown (the all-play record). Three or more: division record if all share a division, otherwise straight to Breakdown, and the whole group is ranked on it in one go. The Shit Bowl uses the inverse of each step.</li>
       <li>A tied bracket game goes to the higher seed; in the Shit Bowl the lower seed number stays in.</li>
       <li>Scores are Sleeper's, pulled automatically every minute while an NFL game is live (every 5 minutes otherwise). Projections use Sleeper's projections and this league's scoring; during a game a player's projection shrinks with the time left. Game clocks come from ESPN.</li>
       <li>A round is settled once every NFL game of its week is over; Sleeper can still apply stat corrections until it closes the week.</li>

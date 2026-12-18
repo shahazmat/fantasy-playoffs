@@ -7,9 +7,11 @@
 //   Outside division  — two clubs: head-to-head (if they played), breakdown, SPR
 //                       three or more (not all in one division): breakdown, SPR
 // "Breakdown" is the all-play record (record if you played every team every week).
-// Whenever a step separates some but not all clubs, the procedure restarts for
-// those still level, picked afresh for that group (so two clubs left from one
-// division go head-to-head, then division record).
+// A tied group is ranked in one pass: every club is ordered on the first step
+// that separates any of them (so four clubs level across divisions are all
+// placed on Breakdown, not picked one at a time with a fresh procedure each
+// time). Only clubs still exactly level on that step start again as their own
+// group, with the procedure chosen afresh for it.
 
 const EPS = 1e-9;
 
@@ -129,40 +131,39 @@ function makeRanker(st, divOf, rand, log, dir = 1) {
     return null;
   };
 
-  // Picks the best of a tied group (Art. VI). The procedure depends on the
-  // group: two clubs or more, all in one division or not. Three or more clubs
-  // not all in one division go straight to Breakdown, with no narrowing to
-  // each division's top club first. When a step separates some clubs but not
-  // all, it starts again for those still level, chosen afresh for that group.
-  // trail: [[step, teamsSeparatedByThatStep], ...] for explaining the result
-  function run(g, trail = []) {
-    if (g.length === 1) return g[0];
+  // Ranks a tied group (Art. VI). The procedure depends on the group: two
+  // clubs or more, all in one division or not. Three or more clubs not all in
+  // one division go straight to Breakdown, with no narrowing to each division's
+  // top club first. The whole group is ordered on the first step that separates
+  // any of its clubs; clubs still exactly level on that step start again as a
+  // group of their own.
+  // trail: [[step, teamsRankedBelowByThatStep], ...] for explaining the result
+  function rankGroup(g, trail = []) {
+    if (g.length === 1) { log && log(g[0], trail); return [g[0]]; }
     const sameDiv = new Set(g.map(i => divOf[i])).size === 1;
     const proc = g.length === 2
       ? (sameDiv ? ['h2h', 'div', 'bd'] : ['h2h', 'bd'])
       : (sameDiv ? ['div', 'bd'] : ['bd']);
     for (const step of proc) {
       const v = metric(step, g);
-      if (!v) continue;
-      const max = Math.max(...v);
-      const f = g.filter((_, k) => v[k] > max - EPS);
-      const beaten = g.filter(i => !f.includes(i));
-      if (f.length === 1) { log && log(f[0], [...trail, [step, beaten]]); return f[0]; }
-      if (f.length < g.length) return run(f, [...trail, [step, beaten]]);
+      if (!v || Math.max(...v) - Math.min(...v) < EPS) continue;
+      const sorted = g.map((team, k) => ({ team, v: v[k] })).sort((x, y) => y.v - x.v);
+      const out = [];
+      for (let i = 0; i < sorted.length;) {
+        let j = i + 1;
+        while (j < sorted.length && sorted[i].v - sorted[j].v < EPS) j++;
+        const below = sorted.slice(j).map(x => x.team);
+        out.push(...rankGroup(sorted.slice(i, j).map(x => x.team), [...trail, [step, below]]));
+        i = j;
+      }
+      return out;
     }
-    const pick = g[Math.floor(rand() * g.length)];
-    log && log(pick, [...trail, ['spr', g.filter(i => i !== pick)]]);
-    return pick;
-  }
-
-  const pickBest = g => run(g);
-
-  function rankGroup(g) {
+    // Nothing separates them: Scissors, Paper, Rock.
     const out = [], rem = [...g];
     while (rem.length) {
-      const b = pickBest(rem);
-      out.push(b);
-      rem.splice(rem.indexOf(b), 1);
+      const pick = rem.splice(Math.floor(rand() * rem.length), 1)[0];
+      log && log(pick, [...trail, ['spr', [...rem]]]);
+      out.push(pick);
     }
     return out;
   }
@@ -208,6 +209,7 @@ export function currentOrder(league, base, dir = 1) {
       return step === 'spr' ? `tied with ${names} (unresolved: Scissors, Paper, Rock)` : `${names} on ${RULE_LABEL[step]}`;
     });
     if (parts.length) notes.set(winner, `${dir > 0 ? 'Ahead of' : 'Below'} ${parts.join('; ')}`);
+    else notes.delete(winner);
   };
   // Deterministic stand-in for SPR so the table doesn't shuffle on refresh.
   let k = 0;
