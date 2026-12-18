@@ -1,7 +1,18 @@
-// Per-league settings that override what the platform API reports.
-// Sleeper still reports 6 playoff teams for our league, but the league moved
-// to a 7-team format: 4 division winners (seeds 1-4) + 3 wild cards (seeds 5-7),
-// with only the #1 seed getting a first-round bye.
+// Per-league settings that override what the platform API reports. Sleeper
+// only knows a 6-team playoff bracket; the league runs its own three brackets
+// (league constitution Art. VI, and the 2026 format in the tlgffl record book):
+//
+//   Playoffs    7 teams: the 4 division winners (seeds 1-4) and 3 wild cards
+//               (5-7). Only seed 1 has a bye: 2 v 7, 3 v 6, 4 v 5, then
+//               re-seeded so seed 1 meets the lowest seed left. Weeks 15-17.
+//   Shit Bowl   The mirror image: the 4 division losers (worst first) and the
+//               3 worst wild cards, decided with the inverse tiebreakers.
+//               Losing advances. Weeks 15-17.
+//   Mediocre    The 2 teams in neither (seeds 8 and 9), best of three over
+//   Bowl        weeks 15-17, a tie counting half; total points decide if still level.
+//
+// A tied bracket game goes to the higher seed (in the Shit Bowl, the lower
+// seed number stays in).
 
 export const DEFAULT_LEAGUE_ID = '1380142135487004672';
 
@@ -12,19 +23,20 @@ export const LEAGUE_OVERRIDES = {
       teams: 7,
       byes: 1,
       divisionWinnersSeeded: true,
-      // Week-15 pairings by seed (the bye seed waits for week 16).
+      weeks: [15, 16, 17],
       firstRound: [[2, 7], [3, 6], [4, 5]],
     },
-    // The Shit Bowl mirrors the playoffs in reverse: the 4 division losers
-    // (seeds 1-4, worst record first) + the 3 worst remaining records
-    // (seeds 5-7), decided with the inverse of the tiebreakers. The constitution
-    // describes a 6-team version; set teams: 6, byes: 2 and
-    // firstRound: [[3, 6], [4, 5]] to go back to that.
     shitBowl: {
       teams: 7,
       byes: 1,
       divisionWinnersSeeded: true,
+      weeks: [15, 16, 17],
       firstRound: [[2, 7], [3, 6], [4, 5]],
+    },
+    mediocreBowl: {
+      teams: 2,
+      weeks: [15, 16, 17],
+      bestOf: 3,
     },
     // Tiebreak procedure from Article VI of the league constitution.
     tiebreakers: 'constitution',

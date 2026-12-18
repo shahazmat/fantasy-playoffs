@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const read = p => readFileSync(join(root, p), 'utf8');
-const MODULES = ['app', 'config', 'race', 'sleeper'];
+const MODULES = ['app', 'bracket', 'config', 'live', 'race', 'sleeper'];
 
 const html = read('index.html');
 const kb = s => `${(Buffer.byteLength(s) / 1024).toFixed(0)} KB`;
@@ -51,7 +51,7 @@ Don't edit these files here: they are copied from
 by \`node build.mjs --embed\`, and a sync there overwrites them. Change the
 tracker in that repo instead.
 
-- \`app.js\`, \`race.js\`, \`sleeper.js\`, \`config.js\`: the tracker, loaded by the page as an island.
+- \`app.js\` and the modules it imports: the tracker, loaded by the page as an island.
 - \`style.css\`: its styles, every rule scoped under \`.pr\`.
 - \`body.html\`: its markup, which the page wraps in \`<div class="pr embedded" data-hide-managers>\`.
   \`data-hide-managers\` keeps Sleeper display names and avatars off the page; only team names show.

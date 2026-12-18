@@ -1,21 +1,16 @@
-// Platform-agnostic playoff race logic: standings, constitution tiebreakers,
-// seeding, clinch/elimination checks and a Monte Carlo simulation of the rest
-// of the regular season.
+// Platform-agnostic seeding logic: standings from the regular season and the
+// constitution's tiebreakers.
 //
 // Tiebreakers (league constitution, Article VI):
 //   Within a division — two clubs: head-to-head, division record, breakdown, SPR
 //                       three or more: division record, breakdown, SPR
 //   Outside division  — two clubs: head-to-head (if they played), breakdown, SPR
-//                       three or more: breakdown, SPR
+//                       three or more (not all in one division): breakdown, SPR
 // "Breakdown" is the all-play record (record if you played every team every week).
-// When a multi-team tie mixes divisions, each division's tied teams are first
-// reduced to their highest-ranked club (NFL-style), so a team never jumps a
-// division mate it lost the division tiebreak to. Whenever a step separates
-// some but not all clubs, the procedure restarts for the remaining group.
+// Whenever a step separates some but not all clubs, the procedure restarts for
+// those still level, picked afresh for that group (so two clubs left from one
+// division go head-to-head, then division record).
 
-const PRIOR_GAMES = 3;   // shrink each team's scoring average toward the league mean
-const MIN_SD = 12;
-const DEFAULT_SD = 25;
 const EPS = 1e-9;
 
 const RULE_LABEL = { h2h: 'head-to-head', div: 'division record', bd: 'breakdown', spr: 'Scissors, Paper, Rock' };
@@ -31,11 +26,6 @@ function newState(T) {
     hw: new Float64Array(T * T), hg: new Float64Array(T * T), // head-to-head
     pf: new Float64Array(T), pa: new Float64Array(T),
   };
-}
-
-function copyState(dst, src) {
-  for (const k of ['w', 'g', 'dw', 'dg', 'bw', 'bg', 'hw', 'hg', 'pf', 'pa']) dst[k].set(src[k]);
-  return dst;
 }
 
 function addGame(st, a, b, sa, sb, sameDiv) {
@@ -139,12 +129,18 @@ function makeRanker(st, divOf, rand, log, dir = 1) {
     return null;
   };
 
+  // Picks the best of a tied group (Art. VI). The procedure depends on the
+  // group: two clubs or more, all in one division or not. Three or more clubs
+  // not all in one division go straight to Breakdown, with no narrowing to
+  // each division's top club first. When a step separates some clubs but not
+  // all, it starts again for those still level, chosen afresh for that group.
   // trail: [[step, teamsSeparatedByThatStep], ...] for explaining the result
-  function run(g, kind, trail = []) {
+  function run(g, trail = []) {
     if (g.length === 1) return g[0];
-    const proc = kind === 'div'
-      ? (g.length === 2 ? ['h2h', 'div', 'bd'] : ['div', 'bd'])
-      : (g.length === 2 ? ['h2h', 'bd'] : ['bd']);
+    const sameDiv = new Set(g.map(i => divOf[i])).size === 1;
+    const proc = g.length === 2
+      ? (sameDiv ? ['h2h', 'div', 'bd'] : ['h2h', 'bd'])
+      : (sameDiv ? ['div', 'bd'] : ['bd']);
     for (const step of proc) {
       const v = metric(step, g);
       if (!v) continue;
@@ -152,23 +148,14 @@ function makeRanker(st, divOf, rand, log, dir = 1) {
       const f = g.filter((_, k) => v[k] > max - EPS);
       const beaten = g.filter(i => !f.includes(i));
       if (f.length === 1) { log && log(f[0], [...trail, [step, beaten]]); return f[0]; }
-      if (f.length < g.length) return run(f, kind, [...trail, [step, beaten]]);
+      if (f.length < g.length) return run(f, [...trail, [step, beaten]]);
     }
     const pick = g[Math.floor(rand() * g.length)];
     log && log(pick, [...trail, ['spr', g.filter(i => i !== pick)]]);
     return pick;
   }
 
-  function pickBest(g) {
-    if (g.length === 1) return g[0];
-    const divs = [...new Set(g.map(i => divOf[i]))];
-    if (divs.length === 1) return run(g, 'div');
-    const tops = divs.map(d => {
-      const m = g.filter(i => divOf[i] === d);
-      return m.length === 1 ? m[0] : run(m, 'div');
-    });
-    return tops.length === 1 ? tops[0] : run(tops, 'out');
-  }
+  const pickBest = g => run(g);
 
   function rankGroup(g) {
     const out = [], rem = [...g];
@@ -214,7 +201,8 @@ export function currentOrder(league, base, dir = 1) {
   const cfg = dir > 0 ? league.playoffs : league.shitBowl;
   const notes = new Map();
   const log = (winner, trail) => {
-    if (notes.has(winner)) return;
+    // Later passes overwrite earlier ones: the seeding pass comes after the
+    // division pass, and it is the one that placed the team.
     const parts = trail.filter(([, beaten]) => beaten.length).map(([step, beaten]) => {
       const names = beaten.map(i => league.teams[i].name).join(', ');
       return step === 'spr' ? `tied with ${names} (unresolved: Scissors, Paper, Rock)` : `${names} on ${RULE_LABEL[step]}`;
@@ -226,199 +214,4 @@ export function currentOrder(league, base, dir = 1) {
   const pseudo = () => ((k++ * 0.6180339887) % 1);
   const { order, divOrder } = seedOrder(base.st, base.divOf, cfg.divisionWinnersSeeded, pseudo, log, dir);
   return { order, divOrder, notes };
-}
-
-// ---------- remaining schedule ----------
-
-export const remainingGames = league => league.games.filter(g => g.status !== 'final');
-export const remainingWeeks = league => league.regularSeasonWeeks.filter(w => w > league.lastFinalWeek);
-
-// ---------- sound clinch / elimination checks ----------
-// Only claims "clinched"/"eliminated" when guaranteed on wins alone; any tie
-// is treated as possibly going either way.
-
-// With dir = -1 the same logic runs on losses: "division clinched" means
-// clinched last place, "playoffs clinched" means locked into the Shit Bowl and
-// "eliminated" means safe from it.
-export function clinchStatus(league, base, dir = 1) {
-  const T = base.T;
-  const rem = new Array(T).fill(0);
-  for (const g of remainingGames(league)) { rem[base.idx.get(g.a)]++; rem[base.idx.get(g.b)]++; }
-  const cur = i => (dir > 0 ? base.st.w[i] : base.st.g[i] - base.st.w[i]);
-  const max = i => cur(i) + rem[i];
-  const { teams: spots, byes, divisionWinnersSeeded } = dir > 0 ? league.playoffs : league.shitBowl;
-  const hasDivs = divisionWinnersSeeded && league.divisions.length > 1;
-  const nDivs = league.divisions.length;
-  const wildcards = hasDivs ? spots - nDivs : spots;
-  const divOf = base.divOf;
-
-  const nonWinnerSlots = list => {
-    const byDiv = new Map();
-    for (const o of list) byDiv.set(divOf[o], (byDiv.get(divOf[o]) || 0) + 1);
-    let n = 0;
-    for (const c of byDiv.values()) n += Math.max(0, c - 1);
-    return n;
-  };
-
-  const out = [];
-  for (let t = 0; t < T; t++) {
-    const others = [];
-    for (let o = 0; o < T; o++) if (o !== t) others.push(o);
-    const mates = others.filter(o => divOf[o] === divOf[t]);
-    const st = { division: null, playoffs: null, bye: null };
-    const threats = others.filter(o => max(o) >= cur(t));   // could finish level or ahead
-    const blockers = others.filter(o => cur(o) > max(t));  // guaranteed to finish ahead
-
-    if (hasDivs) {
-      if (mates.every(o => max(o) < cur(t))) st.division = 'clinched';
-      else if (mates.some(o => cur(o) > max(t))) st.division = 'eliminated';
-      if (st.division === 'clinched' || nonWinnerSlots(threats) < wildcards) st.playoffs = 'clinched';
-      else if (st.division === 'eliminated' && nonWinnerSlots(blockers) >= wildcards) st.playoffs = 'eliminated';
-    } else {
-      if (threats.length < spots) st.playoffs = 'clinched';
-      else if (blockers.length >= spots) st.playoffs = 'eliminated';
-    }
-
-    if (byes > 0) {
-      if (hasDivs) {
-        if (st.division === 'eliminated') st.bye = 'eliminated';
-        else {
-          const divsAhead = new Set(blockers.map(o => divOf[o]));
-          divsAhead.delete(divOf[t]);
-          if (divsAhead.size >= byes) st.bye = 'eliminated';
-          const divsThreat = new Set(threats.filter(o => divOf[o] !== divOf[t]).map(o => divOf[o]));
-          if (st.division === 'clinched' && divsThreat.size < byes) st.bye = 'clinched';
-        }
-      } else if (threats.length < byes) st.bye = 'clinched';
-      else if (blockers.length >= byes) st.bye = 'eliminated';
-    }
-    out.push(st);
-  }
-  return out;
-}
-
-// ---------- scoring model ----------
-
-export function scoringModel(league, base) {
-  const all = base.display.flatMap(d => d.scores);
-  const leagueMean = all.length ? all.reduce((a, b) => a + b, 0) / all.length : 100;
-  let ss = 0, df = 0;
-  const teams = base.display.map(d => {
-    const n = d.scores.length;
-    const raw = n ? d.scores.reduce((a, b) => a + b, 0) / n : leagueMean;
-    for (const x of d.scores) ss += (x - raw) ** 2;
-    df += Math.max(0, n - 1);
-    return { mean: (raw * n + leagueMean * PRIOR_GAMES) / (n + PRIOR_GAMES), raw, games: n };
-  });
-  const sd = df >= 10 ? Math.max(MIN_SD, Math.sqrt(ss / df)) : DEFAULT_SD;
-  return { teams, leagueMean, sd };
-}
-
-// ---------- Monte Carlo ----------
-
-function makeNormal() {
-  let spare = null;
-  return () => {
-    if (spare != null) { const s = spare; spare = null; return s; }
-    let u, v, s;
-    do { u = Math.random() * 2 - 1; v = Math.random() * 2 - 1; s = u * u + v * v; } while (s >= 1 || s === 0);
-    const m = Math.sqrt(-2 * Math.log(s) / s);
-    spare = v * m;
-    return u * m;
-  };
-}
-
-export function simulate(league, base, model, n = 10000) {
-  const { T, idx, divOf } = base;
-  const PO = league.playoffs, SB = league.shitBowl;
-  const nDivs = league.divisions.length;
-  const poDivs = PO.divisionWinnersSeeded && nDivs > 1;
-  const sbDivs = SB && SB.divisionWinnersSeeded && nDivs > 1;
-  const sameDiv = (a, b) => divOf[a] != null && divOf[a] === divOf[b];
-
-  const weeks = remainingWeeks(league);
-  const rem = remainingGames(league);
-  const gamesByWeek = weeks.map(w => rem.filter(g => g.week === w).map(g => [idx.get(g.a), idx.get(g.b)]));
-  const focusWeek = weeks[0] ?? null;
-  const focusGames = focusWeek != null ? gamesByWeek[0] : [];
-  const G = focusGames.length;
-
-  const races = { playoffs: PO, ...(SB ? { shitbowl: SB } : {}) };
-  const tallies = {};
-  for (const key of Object.keys(races)) {
-    tallies[key] = {
-      seedCounts: Array.from({ length: T }, () => new Float64Array(T)),
-      divCount: new Float64Array(T),         // division winner (playoffs) / division loser (Shit Bowl)
-      made: new Uint8Array(n * T),           // per-sim, for conditional odds
-    };
-  }
-  const winsTotal = new Float64Array(T);
-  const focusOutcome = new Uint8Array(n * G); // 1 if team a won focus game g
-
-  const normal = makeNormal();
-  const st = newState(T);
-  const score = new Array(T);
-  const mean = model.teams.map(m => m.mean);
-  const sd = model.sd;
-
-  const tally = (key, s, order, hasDivs) => {
-    const t = tallies[key], spots = races[key].teams;
-    for (let r = 0; r < T; r++) {
-      const i = order[r];
-      t.seedCounts[i][r]++;
-      if (r < spots) t.made[s * T + i] = 1;
-    }
-    if (hasDivs) for (let r = 0; r < nDivs; r++) t.divCount[order[r]]++;
-  };
-
-  for (let s = 0; s < n; s++) {
-    copyState(st, base.st);
-    for (let wi = 0; wi < weeks.length; wi++) {
-      for (let i = 0; i < T; i++) score[i] = mean[i] + sd * normal();
-      const gs = gamesByWeek[wi];
-      for (let gi = 0; gi < gs.length; gi++) {
-        const [a, b] = gs[gi];
-        addGame(st, a, b, score[a], score[b], sameDiv(a, b));
-        if (wi === 0) focusOutcome[s * G + gi] = score[a] > score[b] ? 1 : 0;
-      }
-      addBreakdown(st, score);
-    }
-    tally('playoffs', s, seedOrder(st, divOf, poDivs).order, poDivs);
-    if (SB) tally('shitbowl', s, seedOrder(st, divOf, sbDivs, Math.random, null, -1).order, sbDivs);
-    for (let i = 0; i < T; i++) winsTotal[i] += st.w[i];
-  }
-
-  const summarise = (key, i) => {
-    const t = tallies[key], cfg = races[key];
-    const seeds = Array.from(t.seedCounts[i], c => c / n);
-    return {
-      seeds,
-      made: seeds.slice(0, cfg.teams).reduce((a, b) => a + b, 0),
-      bye: seeds.slice(0, cfg.byes).reduce((a, b) => a + b, 0),
-      division: (key === 'playoffs' ? poDivs : sbDivs) ? t.divCount[i] / n : null,
-    };
-  };
-  const teams = Array.from({ length: T }, (_, i) => ({
-    expWins: winsTotal[i] / n,
-    playoffs: summarise('playoffs', i),
-    shitbowl: SB ? summarise('shitbowl', i) : null,
-  }));
-
-  // P(team x makes the given race | outcome of focus game gi)
-  function conditional(x, gi, key = 'playoffs') {
-    const made = tallies[key].made;
-    let aWins = 0, aWinsIn = 0, bWinsIn = 0;
-    for (let s = 0; s < n; s++) {
-      const m = made[s * T + x];
-      if (focusOutcome[s * G + gi]) { aWins++; aWinsIn += m; } else bWinsIn += m;
-    }
-    return {
-      ifAWins: aWins ? aWinsIn / aWins : null,
-      ifBWins: n - aWins ? bWinsIn / (n - aWins) : null,
-      pAWins: aWins / n,
-    };
-  }
-
-  const focus = focusGames.map(([a, b], gi) => ({ a, b, gi }));
-  return { n, teams, focusWeek, focus, conditional };
 }

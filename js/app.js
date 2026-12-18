@@ -1,8 +1,9 @@
 import { loadSleeperLeague } from './sleeper.js';
 import { DEFAULT_LEAGUE_ID, LEAGUE_OVERRIDES } from './config.js';
-import { buildBase, currentOrder, clinchStatus, scoringModel, simulate, remainingWeeks } from './race.js';
+import { buildBase, currentOrder } from './race.js';
+import { knockout, series } from './bracket.js';
+import { loadNflState, loadMatchups, loadScoreboard, loadProjections, loadStats, lineup } from './live.js';
 
-const SIMS = 10000;
 const $ = id => document.getElementById(id);
 // The tracker's root: <body> on its own page, <div class="pr embedded"> inside another site.
 const root = document.querySelector('.pr') || document.body;
@@ -10,121 +11,109 @@ const embedded = root.classList.contains('embedded');
 // A host site can keep managers off the page (data-hide-managers): no Sleeper
 // display names or avatars, only team names.
 const hideManagers = root.hasAttribute('data-hide-managers');
+
 const params = new URLSearchParams(location.search);
 const leagueId = params.get('league') || DEFAULT_LEAGUE_ID;
 const storeKey = `fp:myteam:${leagueId}`;
 
-// How each race is described. dir = 1 means "best teams get in"; -1 means worst.
-const RACES = {
+// How often to pull from Sleeper and ESPN. Sleeper's CDN refreshes scores
+// about once a minute, so polling faster shows nothing newer; at 2-3 requests
+// a minute this is far inside Sleeper's limit of 1,000 calls a minute per viewer.
+const LIVE_POLL = 60e3;   // while an NFL game is on, or within 15 minutes of a kickoff
+const IDLE_POLL = 5 * 60e3;
+
+const BRACKETS = {
   playoffs: {
-    key: 'playoffs', other: 'shitbowl', dir: 1, name: 'Playoffs', emoji: '🏆',
-    title: 'Playoff picture', made: 'Playoffs', divCol: 'Win div', divTitle: 'Chance of winning the division',
-    zones: ['Division leaders', 'Wild card', 'Outside looking in'],
-    oddsKind: 'po',
-    badges: {
-      bye: ['b-bye', 'z', 'Clinched first-round bye'],
-      division: ['b-div', 'y', 'Clinched division'],
-      made: ['b-po', 'x', 'Clinched playoff spot'],
-      out: ['b-out', 'e', 'Eliminated from playoffs'],
-    },
-    legend: 'clinched bye · clinched division · clinched playoffs · eliminated',
+    key: 'playoffs', name: 'Playoffs', emoji: '🏆', rounds: ['Wild card', 'Semi-finals', 'Championship'],
+    blurb: 'Division winners are seeds 1–4, the best three other records 5–7. Seed 1 has a bye; after the wild-card round the best seed left plays the worst.',
   },
   shitbowl: {
-    key: 'shitbowl', other: 'playoffs', dir: -1, name: 'Shit Bowl', emoji: '💩',
-    title: 'Shit Bowl picture', made: 'Shit Bowl', divCol: 'Last in div', divTitle: 'Chance of finishing last in the division',
-    zones: ['Division cellar-dwellers', 'Wild card (worst records)', 'Safe… for now'],
-    oddsKind: 'sb',
-    badges: {
-      bye: ['b-sb', 'z', 'Locked into the Shit Bowl #1 seed'],
-      division: ['b-sb', 'y', 'Clinched last in division'],
-      made: ['b-sb', 'x', 'Clinched a Shit Bowl spot'],
-      out: ['b-safe', 's', 'Safe from the Shit Bowl'],
-    },
-    legend: 'locked #1 seed · clinched last in division · clinched Shit Bowl · safe',
+    key: 'shitbowl', name: 'Shit Bowl', emoji: '💩', rounds: ['First round', 'Semi-finals', 'The Shit Bowl'], losing: true,
+    blurb: 'The mirror image: division losers are seeds 1–4 (worst first), the three worst other records 5–7. Losing advances, so the last team standing takes the Shit Bowl.',
+  },
+  mediocre: {
+    key: 'mediocre', name: 'Mediocre Bowl', emoji: '😐',
+    blurb: 'The two teams in neither bracket play all three weeks. A tie counts as half a win; if the series ends level, total points decide.',
   },
 };
 
 let state = null;
+let tab = BRACKETS[location.hash.slice(1)] ? location.hash.slice(1) : null;
 let myTeam = null;
-let raceKey = location.hash === '#shitbowl' ? 'shitbowl' : 'playoffs';
+let openGame = null; // { week, a, b } shown in the matchup dialog
+let timer = null;
 
 try { myTeam = localStorage.getItem(storeKey) || null; } catch { /* storage unavailable */ }
 
 // ---------- helpers ----------
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const initials = name => esc(name.replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).slice(0, 2).map(w => w[0] || '').join('').toUpperCase() || '?');
-const fmt1 = x => x.toFixed(1);
-const pctTxt = p => `${Math.round(p * 100)}%`;
-const pctBound = p => (p >= 0.995 ? '>99%' : p < 0.005 ? '<1%' : pctTxt(p));
-const ord = n => n + (['th', 'st', 'nd', 'rd'][(n % 100 >> 3 ^ 1 && n % 10) || 0] || 'th');
-
-function avatar(team, cls = '') {
-  if (team.avatar) return `<img class="av ${cls}" src="${esc(team.avatar)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`;
-  return `<span class="av ${cls}">${initials(team.name)}</span>`;
-}
-
-const record = d => (d.t ? `${d.w}-${d.l}-${d.t}` : `${d.w}-${d.l}`);
-
-function oddsCell(p, status, kind, race) {
-  if (p == null) return '<span class="dash">·</span>';
-  if (status === 'clinched') return `<span class="check" title="Clinched">✓</span>`;
-  if (status === 'eliminated') return `<span class="dash" title="${race?.dir < 0 ? 'Safe' : 'Eliminated'}">—</span>`;
-  return `<span class="odds ${kind}"><span class="bar"><i style="width:${(p * 100).toFixed(1)}%"></i></span>${pctBound(p)}</span>`;
-}
-
-function badge(st, race) {
-  const b = race.badges;
-  const mk = ([cls, letter, title]) => `<span class="badge ${cls}" title="${title}">${letter}</span>`;
-  if (st.bye === 'clinched') return mk(b.bye);
-  if (st.division === 'clinched') return mk(b.division);
-  if (st.playoffs === 'clinched') return mk(b.made);
-  if (st.playoffs === 'eliminated') return mk(b.out);
-  return '';
-}
-
-const R = () => RACES[raceKey];
-const RS = key => state.races[key || raceKey]; // { cfg, cur, clinch }
-const simOf = (i, key) => state.sim?.teams[i][key || raceKey];
-const isMe = i => myTeam != null && String(state.league.teams[i].id) === myTeam;
-const seedIn = (key, i) => {
-  const rs = RS(key);
-  const r = rs.cur.order.indexOf(i);
-  return r < rs.cfg.teams ? r + 1 : null;
+const initials = name => esc(String(name).replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).slice(0, 2).map(w => w[0] || '').join('').toUpperCase() || '?');
+const pts = x => (x == null ? '–' : x.toFixed(2));
+const pts1 = x => (x == null ? '–' : x.toFixed(1));
+const team = id => state.teamById.get(Number(id));
+const isMe = id => myTeam != null && String(id) === myTeam;
+const time = d => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const kickoff = d => {
+  const days = (d - Date.now()) / 864e5;
+  const day = days < 6 && days > -1 ? d.toLocaleDateString([], { weekday: 'short' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  return `${day} ${time(d)}`;
 };
 
-// ---------- load ----------
+function avatar(t, cls = '') {
+  if (t?.avatar) return `<img class="av ${cls}" src="${esc(t.avatar)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`;
+  return `<span class="av ${cls}">${initials(t?.name || '?')}</span>`;
+}
 
-async function load() {
+// ---------- loading ----------
+
+async function loadAll() {
   $('refresh').disabled = true;
   $('error').hidden = true;
   try {
-    const raw = await loadSleeperLeague(leagueId);
+    const [raw, nfl] = await Promise.all([loadSleeperLeague(leagueId), loadNflState()]);
     const ov = LEAGUE_OVERRIDES[leagueId] || {};
     const playoffs = { ...raw.playoffs, ...(ov.playoffs || {}) };
-    const shitBowl = { ...playoffs, firstRound: null, ...(ov.shitBowl || {}) };
-    const league = { ...raw, displayName: ov.displayName || raw.name, playoffs, shitBowl };
+    const shitBowl = { ...playoffs, ...(ov.shitBowl || {}) };
+    const mediocreBowl = { teams: 2, weeks: playoffs.weeks, bestOf: 3, ...(ov.mediocreBowl || {}) };
+    if (!playoffs.weeks) playoffs.weeks = shitBowl.weeks = [playoffs.startWeek, playoffs.startWeek + 1, playoffs.startWeek + 2];
+    // ?weeks=12,13,14 replays the brackets over other weeks, to preview how a finished round looks.
+    const preview = (params.get('weeks') || '').split(',').map(Number).filter(Boolean);
+    if (preview.length === playoffs.weeks.length) playoffs.weeks = shitBowl.weeks = mediocreBowl.weeks = preview;
+    const league = { ...raw, displayName: ov.displayName || raw.name, playoffs, shitBowl, mediocreBowl };
     if (hideManagers) {
       league.teams = league.teams.map(t => ({ ...t, name: t.teamName || `Team ${t.id}`, owner: '', avatar: null }));
     }
     const base = buildBase(league);
-    const races = {
-      playoffs: { cfg: playoffs, cur: currentOrder(league, base, 1), clinch: clinchStatus(league, base, 1) },
-      shitbowl: { cfg: shitBowl, cur: currentOrder(league, base, -1), clinch: clinchStatus(league, base, -1) },
-    };
-    const model = scoringModel(league, base);
-    state = { league, base, races, model, sim: null, loadedAt: new Date() };
+    const po = currentOrder(league, base, 1);
+    const sb = currentOrder(league, base, -1);
+    const ids = order => order.map(i => league.teams[i].id);
+    const poSeeds = ids(po.order).slice(0, playoffs.teams);
+    const sbSeeds = ids(sb.order).slice(0, shitBowl.teams);
+    const taken = new Set([...poSeeds, ...sbSeeds]);
+    const mbSeeds = ids(po.order).filter(id => !taken.has(id)).slice(0, mediocreBowl.teams);
+    const noteMap = (o) => new Map([...o.notes].map(([i, note]) => [league.teams[i].id, note]));
 
-    if (myTeam && !league.teams.some(t => String(t.id) === myTeam)) myTeam = null;
-    renderStatic();
+    state = {
+      league, base, nfl,
+      teamById: new Map(league.teams.map((t, i) => [t.id, { ...t, ...base.display[i] }])),
+      seeds: { playoffs: poSeeds, shitbowl: sbSeeds, mediocre: mbSeeds },
+      notes: { playoffs: noteMap(po), shitbowl: noteMap(sb) },
+      weeks: {},
+      loadedAt: null,
+    };
+    if (myTeam && !state.teamById.has(Number(myTeam))) myTeam = null;
+    if (!tab) tab = myTeam ? bracketOf(Number(myTeam)) || 'playoffs' : 'playoffs';
+    renderTeamSelect();
+
+    await Promise.all(league.playoffs.weeks.map(w => loadWeek(w, true)));
+    state.loadedAt = new Date();
     $('loading').hidden = true;
     $('content').hidden = false;
-
-    await new Promise(r => setTimeout(r, 30)); // let the page paint first
-    const t0 = performance.now();
-    state.sim = simulate(league, base, model, SIMS);
-    state.simMs = performance.now() - t0;
-    renderAll();
+    render();
+    // Projections are big: fetch them after the first paint.
+    await Promise.all(activeWeeks().map(w => loadProjectionsFor(w)));
+    render();
   } catch (err) {
     console.error(err);
     $('loading').hidden = true;
@@ -132,370 +121,427 @@ async function load() {
     $('error').textContent = `Couldn't load the league: ${err.message}`;
   } finally {
     $('refresh').disabled = false;
+    schedule();
   }
 }
+
+const currentWeek = () => Number(state.nfl.display_week ?? state.nfl.week) || 0;
+const activeWeeks = () => state.league.playoffs.weeks.filter(w => w <= currentWeek());
+
+// Loads one bracket week: lineups and points, and the NFL games' status.
+async function loadWeek(week, first = false) {
+  const wk = (state.weeks[week] ||= { week, matchups: null, games: null, proj: null, stats: null, scoring: state.league.scoring });
+  if (week > currentWeek()) return wk; // not played yet: no lineups to show
+  const settled = week < currentWeek() || week <= state.league.lastScoredWeek;
+  if (settled && wk.matchups && wk.games && !first) return wk;
+  const [m, games] = await Promise.all([
+    loadMatchups(leagueId, week),
+    loadScoreboard(state.league.season, week).catch(() => null),
+  ]);
+  wk.matchups = new Map((m || []).map(e => [e.roster_id, e]));
+  if (games) wk.games = games;
+  const allOver = wk.games?.games.length > 0 && wk.games.games.every(g => g.state === 'post');
+  wk.decided = settled || allOver;
+  wk.official = week <= state.league.lastScoredWeek;
+  return wk;
+}
+
+async function loadProjectionsFor(week) {
+  const wk = state.weeks[week];
+  if (!wk || wk.proj) return;
+  try { wk.proj = await loadProjections(state.league.season, week); } catch (e) { console.warn(e); }
+}
+
+async function loadStatsFor(week) {
+  const wk = state.weeks[week];
+  if (!wk) return;
+  const live = !wk.decided;
+  if (wk.stats && !live) return;
+  try { wk.stats = await loadStats(state.league.season, week, live); } catch (e) { console.warn(e); }
+}
+
+function results() {
+  const out = {};
+  for (const wk of Object.values(state.weeks)) {
+    if (!wk.matchups) continue;
+    out[wk.week] = { decided: wk.decided, scores: Object.fromEntries([...wk.matchups].map(([id, e]) => [id, e.points || 0])) };
+  }
+  return out;
+}
+
+function brackets() {
+  const r = results();
+  const { playoffs, shitBowl, mediocreBowl } = state.league;
+  return {
+    playoffs: knockout({ seeds: state.seeds.playoffs, firstRound: playoffs.firstRound, weeks: playoffs.weeks }, r),
+    shitbowl: knockout({ seeds: state.seeds.shitbowl, firstRound: shitBowl.firstRound, weeks: shitBowl.weeks, losingAdvances: true }, r),
+    mediocre: series({ seeds: state.seeds.mediocre, weeks: mediocreBowl.weeks }, r),
+  };
+}
+
+const bracketOf = id => Object.keys(state.seeds).find(k => state.seeds[k].includes(id)) || null;
+
+// ---------- polling ----------
+
+function weekGames(week) { return state?.weeks[week]?.games?.games || []; }
+
+function schedule() {
+  clearTimeout(timer);
+  if (!state) return;
+  const games = weekGames(currentWeek());
+  const now = Date.now();
+  const live = games.some(g => g.state === 'in');
+  const soon = games.some(g => g.state === 'pre' && g.start - now < 15 * 60e3);
+  const delay = live || soon ? LIVE_POLL : IDLE_POLL;
+  state.pollEvery = delay;
+  timer = setTimeout(tick, delay);
+  renderStatus();
+}
+
+async function tick() {
+  if (document.hidden) { schedule(); return; }
+  try {
+    const week = currentWeek();
+    if (state.league.playoffs.weeks.includes(week)) await loadWeek(week);
+    if (openGame && !state.weeks[openGame.week]?.decided) await loadStatsFor(openGame.week);
+    state.loadedAt = new Date();
+    render();
+  } catch (e) {
+    console.warn(e);
+  }
+  schedule();
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state) tick(); });
 
 // ---------- render ----------
 
-function renderStatic() {
+function render() {
+  renderStatus();
+  renderMine();
+  renderTabs();
+  renderBracket();
+  renderNfl();
+  renderSeeds();
+  renderNotes();
+  if (openGame) renderMatchup();
+}
+
+function renderTeamSelect() {
   const { league } = state;
-  if (!embedded) document.title = `${league.displayName} · Playoff Race`;
+  if (!embedded) document.title = `${league.displayName} · Playoffs`;
   $('league-name').textContent = league.displayName;
   const img = $('league-avatar');
   if (league.avatar) { img.src = league.avatar; img.hidden = false; }
-  const sel = $('my-team');
   const sorted = [...league.teams].sort((a, b) => a.name.localeCompare(b.name));
-  sel.innerHTML = '<option value="">— none —</option>' +
+  $('my-team').innerHTML = '<option value="">— none —</option>' +
     sorted.map(t => `<option value="${t.id}"${String(t.id) === myTeam ? ' selected' : ''}>${esc(t.name)}</option>`).join('');
-  renderAll();
 }
 
-function renderAll() {
-  root.dataset.race = raceKey;
-  for (const a of document.querySelectorAll('#race-toggle a')) a.setAttribute('aria-selected', String(a.dataset.race === raceKey));
-  renderHeader();
-  renderSummary();
-  renderPicture();
-  renderBracket();
-  renderDivisions();
-  renderStakes();
-  renderRooting();
-  renderSeeds();
-  renderSchedule();
-  renderNotes();
+function roundName(week) {
+  const k = state.league.playoffs.weeks.indexOf(week);
+  return k < 0 ? '' : ['Round 1', 'Round 2', 'Finals'][k] || `Round ${k + 1}`;
 }
 
-function renderHeader() {
-  const { league, loadedAt } = state;
-  const weeks = league.regularSeasonWeeks;
-  const done = league.lastFinalWeek - weeks[0] + 1;
-  const live = league.liveWeek ? ` · Week ${league.liveWeek} in progress` : '';
-  $('league-sub').textContent = `${league.season} · ${league.platform} · ${Math.max(0, done)} of ${weeks.length} weeks final${live} · updated ${loadedAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+function renderStatus() {
+  if (!state) return;
+  const week = currentWeek();
+  const games = weekGames(week);
+  const live = games.filter(g => g.state === 'in').length;
+  const done = games.filter(g => g.state === 'post').length;
+  const next = games.filter(g => g.state === 'pre').sort((a, b) => a.start - b.start)[0];
+  const weeks = state.league.playoffs.weeks;
+  let line;
+  if (week < weeks[0]) line = `Regular season · the post-season starts in week ${weeks[0]}`;
+  else if (week > weeks[weeks.length - 1]) line = 'Post-season complete';
+  else line = `Week ${week} · ${roundName(week)} · ${done} of ${games.length || '–'} NFL games final`;
+  $('league-sub').textContent = `${state.league.season} post-season · ${line}`;
+
+  let chip;
+  if (live) chip = `<span class="chip live"><i></i>Live · ${live} game${live > 1 ? 's' : ''} on</span>`;
+  else if (next) chip = `<span class="chip">Next kickoff ${esc(kickoff(next.start))}</span>`;
+  else if (games.length) chip = `<span class="chip">Week ${week} complete${state.weeks[week]?.official ? '' : " · awaiting Sleeper's final scoring"}</span>`;
+  else chip = '';
+  const every = state.pollEvery ? (state.pollEvery < 60e3 ? `${state.pollEvery / 1e3} s` : `${state.pollEvery / 60e3} min`) : '';
+  $('status').innerHTML = `${chip}<span class="muted">Updated ${state.loadedAt ? esc(state.loadedAt.toLocaleTimeString()) : '…'}${every ? ` · refreshes every ${every}` : ''}</span>`;
 }
 
-function renderSummary() {
-  const { league, base } = state;
-  const weeks = league.regularSeasonWeeks;
-  const done = Math.max(0, league.lastFinalWeek - weeks[0] + 1);
-  const left = remainingWeeks(league).length;
-  const T = league.teams;
-  const nDiv = league.divisions.length;
-
-  const bubble = key => {
-    const { cfg, cur } = RS(key);
-    const lastIn = cur.order[cfg.teams - 1], firstOut = cur.order[cfg.teams];
-    if (firstOut == null) return null;
-    const r = RACES[key];
-    return {
-      k: `${r.emoji} ${r.name} bubble`,
-      v: `${record(base.display[lastIn])} vs ${record(base.display[firstOut])}`,
-      s: key === 'playoffs'
-        ? `${esc(T[lastIn].name)} (#${cfg.teams}) holds off ${esc(T[firstOut].name)}`
-        : `${esc(T[lastIn].name)} (#${cfg.teams}) is just in, ${esc(T[firstOut].name)} just escapes`,
-    };
-  };
-
-  let best = null;
-  for (const g of league.games) {
-    if (g.status !== 'final') continue;
-    for (const [id, pts] of [[g.a, g.aPts], [g.b, g.bPts]]) if (!best || pts > best.pts) best = { id, pts, week: g.week };
+// The selected team's current game, wherever it is.
+function renderMine() {
+  const el = $('mine');
+  if (!myTeam) { el.hidden = true; return; }
+  const id = Number(myTeam);
+  const key = bracketOf(id);
+  const t = team(id);
+  if (!key) { el.hidden = false; el.innerHTML = `<b>${esc(t.name)}</b> isn't in a post-season bracket.`; return; }
+  const b = brackets()[key];
+  const games = key === 'mediocre' ? b.games : b.rounds.flatMap(r => r.games);
+  const g = games.find(x => (x.a === id || x.b === id) && x.week === currentWeek()) || [...games].reverse().find(x => (x.a === id || x.b === id) && x.scoreA != null);
+  const B = BRACKETS[key];
+  let text = `<b>${esc(t.name)}</b> · ${B.emoji} ${B.name}, seed ${state.seeds[key].indexOf(id) + 1 + (key === 'mediocre' ? state.league.playoffs.teams : 0)}`;
+  if (g && g.a != null && g.b != null) {
+    const mine = g.a === id ? 'A' : 'B';
+    const opp = team(mine === 'A' ? g.b : g.a);
+    const my = g[`score${mine}`], their = g[`score${mine === 'A' ? 'B' : 'A'}`];
+    if (my != null) {
+      const verb = g.decided ? (my > their ? 'beat' : my < their ? 'lost to' : 'tied with') : (my > their ? 'leading' : my < their ? 'trailing' : 'level with');
+      text += ` · week ${g.week}: ${verb} ${esc(opp.name)} ${pts(my)}–${pts(their)}`;
+    } else text += ` · week ${g.week} vs ${esc(opp.name)}`;
+    el.innerHTML = `<button type="button" class="linkish" data-week="${g.week}" data-a="${g.a}" data-b="${g.b}">${text} <span aria-hidden="true">›</span></button>`;
+  } else {
+    el.innerHTML = text;
   }
-  const topPF = base.display.map((d, i) => [i, d.pf]).sort((a, b) => b[1] - a[1])[0];
-  const P = league.playoffs;
-
-  const stats = [
-    { k: 'Regular season', v: `Week ${Math.min(done + 1, weeks.length)} of ${weeks.length}`, s: left ? `${left} week${left > 1 ? 's' : ''} left to play` : 'Complete', prog: done / weeks.length },
-    { k: 'Format', v: `${P.teams} + ${league.shitBowl.teams} teams`, s: `🏆 Playoffs + 💩 Shit Bowl: ${nDiv} division winners/losers + ${P.teams - nDiv} wild cards each, ${P.byes} bye` },
-    bubble('playoffs'),
-    bubble('shitbowl'),
-    best && { k: 'Top weekly score', v: fmt1(best.pts), s: `${esc(T.find(t => t.id === best.id).name)} · week ${best.week}` },
-    topPF && { k: 'Top points for', v: fmt1(topPF[1]), s: esc(T[topPF[0]].name) },
-  ].filter(Boolean);
-
-  $('summary').innerHTML = stats.map(s => `
-    <div class="stat"><div class="k">${s.k}</div><div class="v">${s.v}</div><div class="s">${s.s}</div>
-    ${s.prog != null ? `<div class="progress"><i style="width:${(s.prog * 100).toFixed(0)}%"></i></div>` : ''}</div>`).join('');
+  el.hidden = false;
 }
 
-function renderPicture() {
-  const { league, base, sim } = state;
-  const race = R(), { cfg, cur, clinch } = RS();
-  const nDiv = league.divisions.length;
-  const hasDivs = cfg.divisionWinnersSeeded && nDiv > 1;
-  const divName = id => league.divisions.find(d => d.id === id)?.name || '';
-  const wait = !sim;
-  const cols = 12;
-  const other = RACES[race.other];
-
-  const zone = label => `<tr><td class="zone" colspan="${cols}">${label}</td></tr>`;
-  let rows = '';
-  cur.order.forEach((i, r) => {
-    if (hasDivs && r === 0) rows += zone(race.zones[0]);
-    if (hasDivs && r === nDiv) rows += zone(race.zones[1]);
-    if (r === cfg.teams) rows += zone(race.zones[2]);
-    const t = league.teams[i], d = base.display[i], st = clinch[i], s = simOf(i);
-    const cls = [isMe(i) && 'me', r === cfg.teams - 1 && 'cut'].filter(Boolean).join(' ');
-    const note = cur.notes.get(i);
-    const otherSeed = seedIn(race.other, i);
-    const also = otherSeed ? `<span class="also" title="Also currently #${otherSeed} in the ${other.name} picture">${other.emoji} #${otherSeed}</span>` : '';
-    rows += `<tr class="${cls}">
-      <td class="seed c ${r < cfg.teams ? 'in' : ''}">${r + 1}</td>
-      <td class="l"><div class="team">${avatar(t)}<div><div class="nm">${esc(t.name)}${badge(st, race)}${also}</div>
-        <div class="ow">${[t.owner && esc(t.owner), note && `<span class="tb">${esc(note)}</span>`].filter(Boolean).join(' · ')}</div></div></div></td>
-      ${hasDivs ? `<td class="l muted">${esc(divName(t.divisionId))}</td>` : ''}
-      <td><b>${record(d)}</b></td>
-      ${hasDivs ? `<td>${d.dt ? `${d.dw}-${d.dl}-${d.dt}` : `${d.dw}-${d.dl}`}</td>` : ''}
-      <td title="All-play record: ${fmt1(d.bdPct * 100)}%">${Math.round(d.bdW)}-${Math.round(d.bdL)}</td>
-      <td>${fmt1(d.pf)}</td>
-      <td class="c"><span class="form">${d.last5.map(x => `<i class="${x}" title="${x}"></i>`).join('')}</span></td>
-      <td>${sim ? fmt1(sim.teams[i].expWins) : '…'}</td>
-      ${hasDivs ? `<td>${wait ? '…' : oddsCell(s.division, st.division, race.dir > 0 ? '' : 'sb', race)}</td>` : ''}
-      ${cfg.byes ? `<td>${wait ? '…' : oddsCell(s.bye, st.bye, race.dir > 0 ? 'bye' : 'sb', race)}</td>` : ''}
-      <td>${wait ? '…' : oddsCell(s.made, st.playoffs, race.oddsKind, race)}</td>
-    </tr>`;
-  });
-
-  $('picture').innerHTML = `<thead><tr>
-      <th class="c">Seed</th><th class="l">Team</th>${hasDivs ? '<th class="l">Div</th>' : ''}
-      <th>W-L</th>${hasDivs ? '<th title="Record in division games">Div</th>' : ''}
-      <th title="Breakdown: record if you played every team every week">Breakdown</th>
-      <th>PF</th><th class="c">Last 5</th><th title="Projected final wins">Proj W</th>
-      ${hasDivs ? `<th title="${race.divTitle}">${race.divCol}</th>` : ''}${cfg.byes ? `<th title="${race.dir > 0 ? 'First-round bye' : 'Shit Bowl #1 seed (bye)'}">Bye</th>` : ''}<th>${race.made}</th>
-    </tr></thead><tbody>${rows}</tbody>`;
-
-  $('picture-title').textContent = race.title;
-  $('picture-note').textContent = race.dir > 0
-    ? `Division winners take seeds 1–${nDiv}, then wild cards by record. Ties are broken by head-to-head, division record and breakdown (not points).`
-    : `The inverse of the playoffs: the ${nDiv} division losers take seeds 1–${nDiv} (worst record first), then the ${cfg.teams - nDiv} worst remaining records. Ties use the inverse tiebreakers: losing head-to-head, a worse division record or a worse breakdown puts you further in.`;
-  const b = race.badges;
-  const chip = ([cls, letter]) => `<span class="badge ${cls}">${letter}</span>`;
-  const words = race.legend.split(' · ');
-  $('legend').innerHTML = [b.bye, b.division, b.made, b.out].map((x, k) => `${chip(x)} ${words[k]}`).join(' ') +
-    ` · <span class="also">${other.emoji} #n</span> also in the ${other.name} picture` +
-    ` · ${sim ? `Odds from ${sim.n.toLocaleString()} simulations of the rest of the regular season.` : 'Running simulations…'}`;
+function renderTabs() {
+  for (const a of document.querySelectorAll('#bracket-tabs a')) a.setAttribute('aria-selected', String(a.dataset.tab === tab));
+  root.dataset.bracket = tab;
 }
 
 function renderBracket() {
-  const { league, base } = state;
-  const race = R(), { cfg, cur } = RS();
-  const pairs = cfg.firstRound || (() => {
-    const out = [];
-    for (let a = cfg.byes + 1, b = cfg.teams; a < b; a++, b--) out.push([a, b]);
-    return out;
-  })();
-  const row = s => {
-    const i = cur.order[s - 1], t = league.teams[i];
-    return `<div class="slot ${isMe(i) ? 'me' : ''}"><span class="sd">${s}</span>${avatar(t, 'sm')}<span class="nm">${esc(t.name)}</span><span class="rc">${record(base.display[i])}</span></div>`;
-  };
-  const wk = league.playoffs.startWeek;
-  const label = race.dir > 0 ? 'Wild card' : 'Shit Bowl round 1';
-  let html = '';
-  for (let s = 1; s <= cfg.byes; s++) {
-    html += `<div class="match bye"><div class="hd">Week ${wk} · Bye</div>${row(s)}<div class="slot tbd">Plays the lowest remaining seed in week ${wk + 1}</div></div>`;
+  const B = BRACKETS[tab];
+  const all = brackets();
+  const b = all[tab];
+  $('bracket-title').textContent = `${B.emoji} ${B.name}`;
+  $('bracket-blurb').textContent = B.blurb;
+  let banner = '';
+  if (tab === 'mediocre') {
+    $('bracket').innerHTML = renderSeries(b);
+    if (b.champion) banner = `😐 <b>${esc(team(b.champion).name)}</b> wins the Mediocre Bowl`;
+  } else {
+    $('bracket').innerHTML = `<div class="rounds">${b.rounds.map((r, k) => renderRound(r, k, B)).join('')}</div>`;
+    if (b.champion) banner = tab === 'playoffs'
+      ? `🏆 <b>${esc(team(b.champion).name)}</b> are the champions`
+      : `💩 <b>${esc(team(b.champion).name)}</b> take the Shit Bowl`;
   }
-  for (const [a, b] of pairs) html += `<div class="match"><div class="hd">Week ${wk} · ${label}</div>${row(a)}${row(b)}</div>`;
-  $('bracket').innerHTML = html;
-  $('bracket-sub').textContent = `${race.emoji} Current ${race.name} seeds and week-${wk} matchups.`;
+  $('banner').hidden = !banner;
+  $('banner').innerHTML = banner;
 }
 
-function renderDivisions() {
-  const { league, base, sim } = state;
-  const cur = RS('playoffs').cur;
-  if (!cur.divOrder) { $('divisions').innerHTML = ''; return; }
-  const clinchPO = RS('playoffs').clinch, clinchSB = RS('shitbowl').clinch;
-  $('divisions').innerHTML = league.divisions.map(dv => {
-    const order = cur.divOrder.get(dv.id) || [];
-    const lead = base.display[order[0]];
-    const rows = order.map((i, r) => {
-      const t = league.teams[i], d = base.display[i];
-      const gb = ((lead.w - lead.l) - (d.w - d.l)) / 2;
-      const po = simOf(i, 'playoffs'), sb = simOf(i, 'shitbowl');
-      return `<tr class="${isMe(i) ? 'me' : ''}">
-        <td class="c muted">${r + 1}</td>
-        <td class="l"><div class="team">${avatar(t, 'sm')}<span class="nm">${esc(t.name)}</span></div></td>
-        <td>${record(d)}</td>
-        <td class="muted">${r === 0 ? '—' : gb % 1 ? gb.toFixed(1) : gb}</td>
-        <td>${po ? oddsCell(po.division, clinchPO[i].division, '') : '…'}</td>
-        <td>${sb ? oddsCell(sb.division, clinchSB[i].division, 'sb', RACES.shitbowl) : '…'}</td>
-      </tr>`;
-    }).join('');
-    return `<div class="card division"><h3>${esc(dv.name)}</h3><table class="table">
-      <thead><tr><th></th><th class="l">Team</th><th>W-L</th><th>GB</th><th title="Chance of winning the division (playoffs)">🏆 1st</th><th title="Chance of finishing last (Shit Bowl)">💩 Last</th></tr></thead>
-      <tbody>${rows}</tbody></table></div>`;
-  }).join('');
+function renderRound(round, k, B) {
+  const head = `<h3>${esc(B.rounds[k] || `Round ${k + 1}`)} <small>Week ${round.week}</small></h3>`;
+  const byes = round.byes.map(id => {
+    const t = team(id);
+    return `<div class="bye ${isMe(id) ? 'mine' : ''}"><span class="seed">${state.seeds[B.key].indexOf(id) + 1}</span>${avatar(t, 'sm')}<span class="nm">${esc(t.name)}</span><span class="muted">Bye</span></div>`;
+  });
+  return `<section class="round">${head}<div class="games">${round.games.map(g => renderGame(g, B)).join('')}${byes.join('')}</div></section>`;
 }
 
-function focusGameScores(a, b) {
-  const { league, sim } = state;
-  const ta = league.teams[a].id, tb = league.teams[b].id;
-  const g = league.games.find(x => x.week === sim.focusWeek && ((x.a === ta && x.b === tb) || (x.a === tb && x.b === ta)));
-  if (!g) return null;
-  return { status: g.status, a: g.a === ta ? g.aPts : g.bPts, b: g.a === ta ? g.bPts : g.aPts };
-}
-
-function renderStakes() {
-  const { league, sim } = state;
-  const race = R();
-  const card = $('stakes-card');
-  if (!sim) { card.hidden = false; $('stakes').innerHTML = '<p class="muted">Simulating…</p>'; return; }
-  if (sim.focusWeek == null) { card.hidden = true; return; }
-  card.hidden = false;
-  const live = league.liveWeek === sim.focusWeek;
-  $('stakes-title').textContent = `What's at stake · Week ${sim.focusWeek}${live ? ' (live)' : ''}`;
-  $('stakes-sub').textContent = race.dir > 0
-    ? "Each team's playoff odds with a win vs. a loss this week, biggest swings first."
-    : "Each team's Shit Bowl odds with a win vs. a loss this week, biggest swings first. Lower is better.";
-
-  const games = sim.focus.map(({ a, b, gi }) => {
-    const ca = sim.conditional(a, gi, raceKey), cb = sim.conditional(b, gi, raceKey);
-    const A = { i: a, win: ca.ifAWins, lose: ca.ifBWins, pWin: ca.pAWins };
-    const B = { i: b, win: cb.ifBWins, lose: cb.ifAWins, pWin: 1 - ca.pAWins };
-    const swing = Math.abs(A.win - A.lose) + Math.abs(B.win - B.lose);
-    return { A, B, swing, sc: focusGameScores(a, b) };
-  }).sort((x, y) => y.swing - x.swing);
-
-  const side = (S, pts) => {
-    const t = league.teams[S.i];
-    const d = Math.abs(S.win - S.lose);
-    return `<div class="side"><span class="nm">${avatar(t, 'sm')}${esc(t.name)}</span>
-      ${pts != null ? `<span class="pts">${fmt1(pts)}</span>` : `<span class="muted">${pctTxt(S.pWin)} to win</span>`}
-      <span class="sw">W <b>${pctTxt(S.win)}</b> · L <b>${pctTxt(S.lose)}</b> <span class="swing ${d > 0.005 ? (race.dir > 0 ? 'up' : 'down') : ''}">(${Math.round(d * 100)})</span></span></div>`;
-  };
-
-  $('stakes').innerHTML = games.map(g => {
-    const mine = isMe(g.A.i) || isMe(g.B.i);
-    const showPts = g.sc && g.sc.status === 'live';
-    return `<div class="stake ${mine ? 'me' : ''}">
-      <div class="meta"><span>${showPts ? 'Live' : 'Win probability'}</span><span>${race.name} odds swing: <b>${Math.round(g.swing * 100)} pts</b></span></div>
-      ${side(g.A, showPts ? g.sc.a : null)}${side(g.B, showPts ? g.sc.b : null)}</div>`;
-  }).join('');
-}
-
-function renderRooting() {
-  const { league, sim } = state;
-  const race = R();
-  const card = $('rooting-card');
-  if (sim && sim.focusWeek == null) { card.hidden = true; return; }
-  card.hidden = false;
-  if (!sim) { $('rooting').innerHTML = '<p class="muted">Simulating…</p>'; $('rooting-sub').textContent = ''; return; }
-  const me = myTeam != null ? league.teams.findIndex(t => String(t.id) === myTeam) : -1;
-  $('rooting-title').textContent = `Rooting guide · Week ${sim.focusWeek}`;
-  if (me < 0) {
-    $('rooting-sub').textContent = 'Pick your team at the top of the page to see who to cheer for in every game this week.';
-    $('rooting').innerHTML = '';
-    return;
+function gameState(g) {
+  const wk = state.weeks[g.week];
+  if (g.a == null || g.b == null) return { cls: 'pending', label: '' };
+  if (g.decided) return { cls: 'final', label: wk?.official ? 'Final' : 'Final · awaiting Sleeper' };
+  if (!wk?.matchups) return { cls: 'upcoming', label: `Week ${g.week}` };
+  const la = lineupFor(g.week, g.a), lb = lineupFor(g.week, g.b);
+  if (!la || !lb) return { cls: 'upcoming', label: '' };
+  const toPlay = la.toPlay + lb.toPlay, playing = la.playing + lb.playing;
+  if (!wk.games) return { cls: 'live', label: 'In progress' };
+  if (playing === 0 && la.done + lb.done === 0) {
+    const first = [...la.starters, ...lb.starters].map(p => p.game?.start).filter(Boolean).sort((x, y) => x - y)[0];
+    return { cls: 'upcoming', label: first ? `Starts ${kickoff(first)}` : 'Upcoming' };
   }
-  const meName = league.teams[me].name;
-  $('rooting-sub').textContent = race.dir > 0
-    ? `How each result changes ${meName}'s playoff odds (currently ${pctTxt(simOf(me).made)}).`
-    : `How each result changes ${meName}'s Shit Bowl odds (currently ${pctTxt(simOf(me).made)}). Root to push them down.`;
+  return { cls: 'live', label: `${playing ? `<span class="dot"></span>${playing} playing · ` : ''}${toPlay} to play` };
+}
 
-  const items = sim.focus.map(({ a, b, gi }) => {
-    const c = sim.conditional(me, gi, raceKey);
-    const aBetter = race.dir > 0 ? c.ifAWins >= c.ifBWins : c.ifAWins <= c.ifBWins;
-    const good = aBetter ? c.ifAWins : c.ifBWins, bad = aBetter ? c.ifBWins : c.ifAWins;
-    return { root: aBetter ? a : b, against: aBetter ? b : a, good, bad, mine: a === me || b === me };
-  }).sort((x, y) => (y.mine - x.mine) || (Math.abs(y.good - y.bad) - Math.abs(x.good - x.bad)));
+function lineupFor(week, id) {
+  const wk = state.weeks[week];
+  const entry = wk?.matchups?.get(id);
+  if (!entry) return null;
+  return lineup(entry, state.league.rosterPositions, wk);
+}
 
-  $('rooting').innerHTML = `<div class="root-list">${items.map(it => {
-    const d = Math.abs(it.good - it.bad);
-    const Rt = league.teams[it.root], At = league.teams[it.against];
-    const deltaTxt = race.dir > 0 ? `+${Math.round(d * 100)} pts` : `−${Math.round(d * 100)} pts`;
-    return `<div class="root ${it.mine ? 'mine' : ''} ${d < 0.005 ? 'meh' : ''}">
-      <div class="who">${it.mine ? '<b>Your game:</b>' : 'Root for'} ${avatar(Rt, 'sm')}<b>${esc(Rt.name)}</b><span class="vs">over ${esc(At.name)}</span></div>
-      <div class="delta ${d >= 0.005 ? 'up' : 'muted'}">${d < 0.005 ? 'No effect' : deltaTxt}<small>${pctTxt(it.good)} vs ${pctTxt(it.bad)}</small></div>
-    </div>`;
-  }).join('')}</div>`;
+function teamRow(g, side, B, st) {
+  const id = side === 'A' ? g.a : g.b;
+  const seed = side === 'A' ? g.seedA : g.seedB;
+  if (id == null) {
+    const label = g.pending === 'lowest' ? 'Lowest seed left' : B.losing ? 'Loser goes on' : 'Winner';
+    return `<div class="side tbd"><span class="seed"></span><span class="av sm"></span><span class="nm">${label}</span><span class="score"></span></div>`;
+  }
+  const t = team(id);
+  const score = side === 'A' ? g.scoreA : g.scoreB;
+  const other = side === 'A' ? g.scoreB : g.scoreA;
+  const lu = st.cls !== 'pending' ? lineupFor(g.week, id) : null;
+  const ahead = score != null && other != null && score > other && st.cls !== 'upcoming';
+  const adv = g.advancer === id;
+  const mark = adv ? `<span class="adv" title="${B.losing ? 'Lost, so goes on' : 'Goes through'}">${B.losing ? '💩' : '✓'}</span>` : '';
+  const proj = lu?.live != null && (st.cls === 'live' || st.cls === 'upcoming') ? `<small>proj ${pts1(lu.live)}</small>` : '';
+  return `<div class="side ${ahead ? 'ahead' : ''} ${adv ? 'through' : ''} ${g.decided && !adv ? 'out' : ''} ${isMe(id) ? 'mine' : ''}">
+    <span class="seed">${seed ?? ''}</span>${avatar(t, 'sm')}<span class="nm">${esc(t.name)}${mark}</span>
+    <span class="score">${st.cls === 'upcoming' || score == null ? '' : pts(score)}${proj}</span></div>`;
+}
+
+function renderGame(g, B) {
+  const st = gameState(g);
+  const rows = teamRow(g, 'A', B, st) + teamRow(g, 'B', B, st);
+  const meta = st.label ? `<div class="meta ${st.cls}">${st.label}</div>` : '';
+  if (g.a == null || g.b == null || st.cls === 'upcoming' && !state.weeks[g.week]?.matchups) {
+    return `<div class="game ${st.cls}">${rows}${meta}</div>`;
+  }
+  return `<button type="button" class="game ${st.cls}" data-week="${g.week}" data-a="${g.a}" data-b="${g.b}" aria-label="Open ${esc(team(g.a).name)} v ${esc(team(g.b).name)}, week ${g.week}">${rows}${meta}</button>`;
+}
+
+function renderSeries(s) {
+  const [a, b] = state.seeds.mediocre;
+  if (a == null || b == null) return '<p class="muted">No Mediocre Bowl this season.</p>';
+  const B = BRACKETS.mediocre;
+  const base = state.league.playoffs.teams;
+  const head = `<div class="series-score">
+    <div class="${isMe(a) ? 'mine' : ''}">${avatar(team(a))}<b>${esc(team(a).name)}</b><span class="muted">seed ${base + 1}</span></div>
+    <div class="tally">${s.winsA}<span>–</span>${s.winsB}<small>${s.totalA || s.totalB ? `${pts(s.totalA)}–${pts(s.totalB)} pts` : 'best of three'}</small></div>
+    <div class="${isMe(b) ? 'mine' : ''}">${avatar(team(b))}<b>${esc(team(b).name)}</b><span class="muted">seed ${base + 2}</span></div>
+  </div>`;
+  const games = s.games.map((g, k) => {
+    const gg = { ...g, seedA: base + 1, seedB: base + 2, advancer: g.winner };
+    return `<section class="round"><h3>Game ${k + 1} <small>Week ${g.week}</small></h3><div class="games">${renderGame(gg, B)}</div></section>`;
+  });
+  return head + `<div class="rounds">${games.join('')}</div>`;
+}
+
+// This week's NFL games: kickoff, live clock and score, or the final score.
+function renderNfl() {
+  const week = currentWeek();
+  const games = [...weekGames(week)].sort((x, y) => x.start - y.start);
+  $('nfl-card').hidden = !games.length;
+  if (!games.length) return;
+  const live = games.filter(g => g.state === 'in').length;
+  const done = games.filter(g => g.state === 'post').length;
+  $('nfl-title').textContent = `NFL games · week ${week}`;
+  $('nfl-sub').textContent = `${done} of ${games.length} final${live ? ` · ${live} live` : ''}. Scores and clocks from ESPN.`;
+  $('nfl').innerHTML = games.map(g => {
+    const side = (t, other) => `<div class="nt ${g.state !== 'pre' && t.score > other.score ? 'ahead' : ''}"><b>${esc(t.team)}</b>${g.state === 'in' && g.possession && g.possession === t.espnId ? `<span class="ball" title="${g.redZone ? 'In the red zone' : 'Has the ball'}">${g.redZone ? '🔴' : '🏈'}</span>` : ''}<span>${g.state === 'pre' ? '' : t.score}</span></div>`;
+    const when = g.state === 'pre' ? esc(kickoff(g.start))
+      : g.state === 'post' ? (g.period > 4 ? 'Final/OT' : 'Final')
+      : `<span class="dot"></span>${/half/i.test(g.detail) ? 'Half-time' : g.period > 4 ? `OT ${esc(g.displayClock)}` : `Q${g.period} ${esc(g.displayClock)}`}`;
+    return `<div class="ngame ${g.state}">${side(g.away, g.home)}${side(g.home, g.away)}<div class="meta ${g.state === 'in' ? 'live' : ''}">${when}</div></div>`;
+  }).join('');
 }
 
 function renderSeeds() {
-  const { league, sim } = state;
-  const race = R(), { cfg } = RS();
-  $('seeds-title').textContent = `${race.emoji} ${race.name} seed odds`;
-  $('seeds-sub').textContent = race.dir > 0
-    ? 'Chance of finishing in each playoff seed.'
-    : 'Chance of finishing in each Shit Bowl seed (1 = worst team in the league).';
-  if (!sim) { $('seeds').innerHTML = '<tbody><tr><td class="l muted">Simulating…</td></tr></tbody>'; return; }
-  const order = league.teams.map((_, i) => i).sort((a, b) =>
-    (simOf(b).made - simOf(a).made) || race.dir * (sim.teams[b].expWins - sim.teams[a].expWins));
-  const cell = p => {
-    const alpha = Math.min(1, p * 1.1);
-    return `<td class="h ${p < 0.005 ? 'z' : ''}" style="background:rgba(var(--heat),${alpha.toFixed(3)});${p > 0.45 ? 'color:#fff' : ''}">${p < 0.005 ? '' : p >= 0.995 ? '>99' : Math.round(p * 100)}</td>`;
-  };
-  const head = Array.from({ length: cfg.teams }, (_, k) => `<th class="c">${k + 1}</th>`).join('');
-  const rows = order.map(i => {
-    const t = league.teams[i], s = simOf(i);
-    return `<tr class="${isMe(i) ? 'me' : ''}"><td class="l"><div class="team">${avatar(t, 'sm')}<span class="nm">${esc(t.name)}</span></div></td>
-      ${s.seeds.slice(0, cfg.teams).map(cell).join('')}
-      <td class="c"><b>${pctBound(s.made)}</b></td></tr>`;
+  const key = tab;
+  const ids = state.seeds[key];
+  const notes = key === 'shitbowl' ? state.notes.shitbowl : state.notes.playoffs;
+  const offset = key === 'mediocre' ? state.league.playoffs.teams : 0;
+  const divName = id => state.league.divisions.find(d => d.id === team(id).divisionId)?.name || '';
+  $('seeds').innerHTML = ids.map((id, k) => {
+    const t = team(id);
+    const rec = t.t ? `${t.w}-${t.l}-${t.t}` : `${t.w}-${t.l}`;
+    const note = notes.get(id);
+    return `<li class="${isMe(id) ? 'mine' : ''}"><span class="seed">${k + 1 + offset}</span>${avatar(t, 'sm')}<span><b>${esc(t.name)}</b> <span class="muted">${rec} · ${esc(divName(id))}${!hideManagers && t.owner ? ` · ${esc(t.owner)}` : ''}</span>${note ? `<small>${esc(note)}</small>` : ''}</span></li>`;
   }).join('');
-  $('seeds').innerHTML = `<thead><tr><th class="l">Team</th>${head}<th class="c">Total</th></tr></thead><tbody>${rows}</tbody>`;
-}
-
-function renderSchedule() {
-  const { league, base, model } = state;
-  const cur = RS().cur;
-  const weeks = remainingWeeks(league);
-  if (!weeks.length) { $('schedule').innerHTML = '<tbody><tr><td class="l muted">Regular season complete.</td></tr></tbody>'; return; }
-  const means = model.teams.map(m => m.mean);
-  const lo = Math.min(...means), hi = Math.max(...means);
-  const strength = i => (hi > lo ? (means[i] - lo) / (hi - lo) : 0.5);
-  const idOf = i => league.teams[i].id;
-
-  const opps = league.teams.map((_, i) => weeks.map(w => {
-    const g = league.games.find(x => x.week === w && (x.a === idOf(i) || x.b === idOf(i)));
-    if (!g) return null;
-    return { j: base.idx.get(g.a === idOf(i) ? g.b : g.a), live: g.status === 'live' };
-  }));
-  const sos = opps.map(list => {
-    const xs = list.filter(Boolean).map(o => means[o.j]);
-    return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0;
-  });
-  const sosRank = new Map([...sos.keys()].sort((a, b) => sos[b] - sos[a]).map((i, r) => [i, r + 1]));
-
-  const rows = cur.order.map(i => {
-    const t = league.teams[i];
-    const cells = opps[i].map(o => {
-      if (!o) return '<td class="op muted">bye</td>';
-      const op = league.teams[o.j];
-      const a = 0.08 + strength(o.j) * 0.5;
-      return `<td class="op"><div class="opp ${o.live ? 'live' : ''}" style="background:rgba(43,108,176,${a.toFixed(3)})" title="${esc(op.name)} · avg ${fmt1(model.teams[o.j].raw)}">${avatar(op, 'sm')}<span class="on">${esc(op.name)}</span><span class="r">${record(base.display[o.j])}</span></div></td>`;
-    }).join('');
-    return `<tr class="${isMe(i) ? 'me' : ''}"><td class="l"><div class="team">${avatar(t, 'sm')}<span class="nm">${esc(t.name)}</span></div></td>${cells}<td class="c">${ord(sosRank.get(i))}</td></tr>`;
-  }).join('');
-  const head = weeks.map(w => `<th class="l">Wk ${w}${w === league.liveWeek ? ' · live' : ''}</th>`).join('');
-  $('schedule').innerHTML = `<thead><tr><th class="l">Team</th>${head}<th class="c">SOS</th></tr></thead><tbody>${rows}</tbody>`;
 }
 
 function renderNotes() {
-  const { league, model, sim } = state;
-  const P = league.playoffs, S = league.shitBowl;
-  const nDiv = league.divisions.length;
-  $('notes').innerHTML = `
-    <h3>How this works</h3>
+  $('notes').innerHTML = `<h3>How it works</h3>
     <ul>
-      <li>Results and schedule come live from ${esc(league.platform)}. Only weeks the platform has marked final count${league.liveWeek ? `; week ${league.liveWeek} is treated as not yet played until it's final` : ''}.</li>
-      <li>Playoffs: ${P.teams} teams. Division winners are seeds 1–${nDiv}, the best remaining records are wild cards, and the top ${P.byes === 1 ? 'seed gets a bye' : `${P.byes} seeds get byes`}.</li>
-      <li>Shit Bowl: ${S.teams} teams, the inverse of the playoffs. Division losers are seeds 1–${nDiv} (worst first), the worst remaining records are wild cards, and the worst ${S.byes === 1 ? 'seed gets a bye' : `${S.byes} seeds get byes`}. The two races are worked out separately, so a team can show odds in both (e.g. a weak division winner who could also be one of the worst wild cards).</li>
-      <li>Tiebreakers (constitution, Art. VI). Inside a division: head-to-head (two teams only), then division record, then breakdown, then Scissors, Paper, Rock. Across divisions: head-to-head if they've played, then breakdown, then SPR. Breakdown is the all-play record: what your record would be if you'd played every team every week. The Shit Bowl uses the inverse of each step.</li>
-      <li>When teams from more than one division are tied, each division's tied teams are first narrowed to their top team. Whenever a tiebreaker separates some teams but not all, the procedure starts again for those still tied. A tie that's still unbroken after breakdown is decided by a coin flip in the simulation.</li>
-      <li>Odds: each remaining week is simulated ${sim ? sim.n.toLocaleString() : SIMS.toLocaleString()} times. Each team's score is drawn from a normal distribution around its season average (pulled toward the league average of ${fmt1(model.leagueMean)}) with a spread of ±${fmt1(model.sd)} points. Roster changes, injuries and byes aren't modelled.</li>
-      <li>Clinched/eliminated marks only appear when they're guaranteed on wins alone. A percentage can round to >99% or <1% before a team has mathematically clinched or been eliminated.</li>
+      <li>Seeds come from the final regular-season standings, with the constitution's tiebreakers (Art. VI). Two tied teams: head-to-head, then division record if they share a division, then Breakdown (the all-play record). Three or more: division record if all share a division, otherwise straight to Breakdown. The Shit Bowl uses the inverse of each step.</li>
+      <li>A tied bracket game goes to the higher seed; in the Shit Bowl the lower seed number stays in.</li>
+      <li>Scores are Sleeper's, pulled automatically every minute while an NFL game is live (every 5 minutes otherwise). Projections use Sleeper's projections and this league's scoring; during a game a player's projection shrinks with the time left. Game clocks come from ESPN.</li>
+      <li>A round is settled once every NFL game of its week is over; Sleeper can still apply stat corrections until it closes the week.</li>
     </ul>
-    <p>Add <code>?league=&lt;sleeper league id&gt;</code> to the URL to track a different Sleeper league. Link straight to the Shit Bowl view with <code>#shitbowl</code>.${sim ? ` Simulated in ${Math.round(state.simMs)} ms.` : ''}</p>`;
+    <p>Add <code>?league=&lt;sleeper league id&gt;</code> to the URL for another Sleeper league.</p>`;
+}
+
+// ---------- matchup dialog ----------
+
+function gameInfo(p) {
+  const g = p.game;
+  if (!p.team) return '';
+  if (!g) return 'BYE';
+  const home = g.home.team === p.team;
+  const us = home ? g.home : g.away, them = home ? g.away : g.home;
+  const vs = `${home ? 'vs' : '@'} ${them.team}`;
+  if (g.state === 'pre') return `${vs} · ${kickoff(g.start)}`;
+  if (g.state === 'post') {
+    const r = us.score > them.score ? 'W' : us.score < them.score ? 'L' : 'T';
+    return `${vs} · <b>${r}</b> ${us.score}–${them.score}`;
+  }
+  const when = /half/i.test(g.detail) ? 'Half' : g.period > 4 ? `OT ${g.displayClock}` : `Q${g.period} ${g.displayClock}`;
+  const ball = g.possession && g.possession === us.espnId ? ` <span class="ball" title="${g.redZone ? 'In the red zone' : 'Has the ball'}">${g.redZone ? '🔴' : '🏈'}</span>` : '';
+  return `${vs} · <span class="clock">${when}</span> · ${us.score}–${them.score}${ball}`;
+}
+
+function playerCell(p, side) {
+  if (!p) return `<div class="pl ${side} none"></div>`;
+  if (p.empty) return `<div class="pl ${side} empty"><div class="who"><b>Empty</b></div><div class="pp"><b>0.00</b></div></div>`;
+  const inj = p.injury ? `<span class="inj inj-${esc(p.injury)}" title="${esc(p.injuryLong)}">${esc(p.injury)}</span>` : '';
+  const proj = p.projected != null ? `proj ${pts1(p.projected)}` : '';
+  return `<div class="pl ${side} st-${p.status}">
+    <div class="who">
+      <div class="name"><b class="nf">${esc(p.name)}</b><b class="ns">${esc(p.short)}</b>${inj}</div>
+      <div class="sub"><span>${esc(p.position)}${p.position !== 'DEF' && p.team ? ` · ${esc(p.team)}` : ''}</span><span class="sep"> · </span><span class="gm">${gameInfo(p)}</span></div>
+      ${p.line ? `<div class="line">${esc(p.line)}</div>` : ''}
+    </div>
+    <div class="pp"><b>${p.status === 'pre' ? '–' : pts(p.points)}</b><small>${proj}</small></div>
+  </div>`;
+}
+
+function renderMatchup() {
+  const { week, a, b } = openGame;
+  const wk = state.weeks[week];
+  const la = lineupFor(week, a), lb = lineupFor(week, b);
+  const dlg = $('matchup');
+  if (!la || !lb) { dlg.querySelector('.body').innerHTML = '<p class="muted">No lineups for this week yet.</p>'; return; }
+  const ta = team(a), tb = team(b);
+  const key = bracketOf(a);
+  const B = BRACKETS[key];
+  const seed = id => state.seeds[key].indexOf(id) + 1 + (key === 'mediocre' ? state.league.playoffs.teams : 0);
+  const st = gameState({ week, a, b, decided: !!wk?.decided });
+  const sideHead = (t, lu, side) => `<div class="th ${side} ${isMe(t.id) ? 'mine' : ''}">
+      ${avatar(t)}<div><b>${esc(t.name)}</b><span class="muted">#${seed(t.id)} · ${t.w}-${t.l}${t.t ? `-${t.t}` : ''}</span></div>
+      <div class="big">${pts(lu.points)}</div>
+      <div class="muted small">${lu.projected != null ? `proj ${pts1(wk?.decided ? lu.projected : lu.live)}` : ''}${lu.toPlay + lu.playing ? ` · ${lu.playing ? `${lu.playing} playing, ` : ''}${lu.toPlay} to play` : ''}</div>
+    </div>`;
+  const rows = la.starters.map((p, k) => `<div class="prow">${playerCell(p, 'l')}<div class="slot">${esc(slotLabel(p.slot || lb.starters[k]?.slot))}</div>${playerCell(lb.starters[k], 'r')}</div>`);
+  const nb = Math.max(la.bench.length, lb.bench.length);
+  const bench = Array.from({ length: nb }, (_, k) => `<div class="prow bench">${playerCell(la.bench[k], 'l')}<div class="slot">${esc(slotLabel(la.bench[k]?.slot || lb.bench[k]?.slot || 'BN'))}</div>${playerCell(lb.bench[k], 'r')}</div>`);
+  dlg.querySelector('.title').innerHTML = `${B.emoji} ${B.name} · week ${week} <span class="meta ${st.cls}">${st.label}</span>`;
+  dlg.querySelector('.body').innerHTML = `
+    <div class="mhead">${sideHead(ta, la, 'l')}<div class="vs">v</div>${sideHead(tb, lb, 'r')}</div>
+    <div class="plist">${rows.join('')}</div>
+    <h4>Bench</h4>
+    <div class="plist">${bench.join('')}</div>
+    ${wk?.stats ? '' : '<p class="muted small">Loading stat lines…</p>'}`;
+}
+
+const slotLabel = s => ({ FLEX: 'FLX', SUPER_FLEX: 'SF', REC_FLEX: 'RWF', WRRB_FLEX: 'W/R', BN: 'BN', IR: 'IR' }[s] || s || '');
+
+async function openMatchup(week, a, b) {
+  openGame = { week: Number(week), a: Number(a), b: Number(b) };
+  const dlg = $('matchup');
+  renderMatchup();
+  if (!dlg.open) dlg.showModal();
+  await Promise.all([loadProjectionsFor(openGame.week), loadStatsFor(openGame.week)]);
+  if (openGame) renderMatchup();
 }
 
 // ---------- events ----------
 
+root.addEventListener('click', e => {
+  const btn = e.target.closest('[data-week][data-a][data-b]');
+  if (btn) openMatchup(btn.dataset.week, btn.dataset.a, btn.dataset.b);
+});
+$('matchup').addEventListener('close', () => { openGame = null; });
+$('matchup').addEventListener('click', e => { if (e.target === $('matchup')) $('matchup').close(); });
+$('close-matchup').addEventListener('click', () => $('matchup').close());
 $('my-team').addEventListener('change', e => {
   myTeam = e.target.value || null;
   try { myTeam ? localStorage.setItem(storeKey, myTeam) : localStorage.removeItem(storeKey); } catch { /* ignore */ }
-  if (state) renderAll();
+  if (state) render();
 });
-$('refresh').addEventListener('click', load);
+$('refresh').addEventListener('click', async () => {
+  if (!state) return loadAll();
+  $('refresh').disabled = true;
+  try {
+    await Promise.all(activeWeeks().map(w => loadWeek(w, true)));
+    if (openGame) await loadStatsFor(openGame.week);
+    state.loadedAt = new Date();
+    render();
+  } finally { $('refresh').disabled = false; schedule(); }
+});
 window.addEventListener('hashchange', () => {
-  raceKey = location.hash === '#shitbowl' ? 'shitbowl' : 'playoffs';
-  if (state) renderAll();
+  const k = location.hash.slice(1);
+  if (BRACKETS[k]) { tab = k; if (state) render(); }
 });
 
-load();
+loadAll();

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Playoff Race</title>
-  <meta name="description" content="Live playoff race tracker: standings, playoff odds and what's at stake each week.">
+  <title>Playoffs</title>
+  <meta name="description" content="Live playoff brackets: the Playoffs, the Shit Bowl and the Mediocre Bowl, with every matchup broken down by player.">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏆</text></svg>">
   <link rel="stylesheet" href="css/style.css">
 </head>
@@ -14,7 +14,7 @@
       <div class="brand">
         <img id="league-avatar" class="league-avatar" alt="" hidden>
         <div>
-          <h1 id="league-name">Playoff Race</h1>
+          <h1 id="league-name">Playoffs</h1>
           <p id="league-sub" class="muted">Loading league…</p>
         </div>
       </div>
@@ -33,70 +33,52 @@
     <div id="loading" class="loading">Fetching league data…</div>
 
     <div id="content" hidden>
-      <section class="summary" id="summary"></section>
+      <p class="status" id="status" aria-live="polite"></p>
+      <p class="mine-line" id="mine" hidden></p>
 
-      <nav class="race-toggle" id="race-toggle" role="tablist" aria-label="Which race">
-        <a href="#playoffs" role="tab" data-race="playoffs">🏆 Playoffs</a>
-        <a href="#shitbowl" role="tab" data-race="shitbowl">💩 Shit Bowl</a>
+      <nav class="tabs" id="bracket-tabs" role="tablist" aria-label="Which bracket">
+        <a href="#playoffs" role="tab" data-tab="playoffs">🏆 Playoffs</a>
+        <a href="#shitbowl" role="tab" data-tab="shitbowl">💩 Shit Bowl</a>
+        <a href="#mediocre" role="tab" data-tab="mediocre">😐 Mediocre Bowl</a>
       </nav>
 
       <section class="card">
         <div class="card-head">
-          <h2 id="picture-title">Playoff picture</h2>
-          <p class="muted" id="picture-note"></p>
+          <h2 id="bracket-title">Playoffs</h2>
+          <p class="muted" id="bracket-blurb"></p>
         </div>
-        <div class="table-scroll"><table class="table picture" id="picture"></table></div>
-        <p class="legend muted" id="legend"></p>
+        <p class="banner" id="banner" hidden></p>
+        <div id="bracket"></div>
+        <p class="hint muted">Select a matchup for the player-by-player breakdown.</p>
       </section>
 
-      <section class="card" id="bracket-card">
+      <section class="card" id="nfl-card" hidden>
         <div class="card-head">
-          <h2>If the season ended today</h2>
-          <p class="muted" id="bracket-sub"></p>
+          <h2 id="nfl-title">NFL games</h2>
+          <p class="muted" id="nfl-sub"></p>
         </div>
-        <div class="bracket" id="bracket"></div>
-      </section>
-
-      <section>
-        <h2 class="section-title">Division standings</h2>
-        <div class="divisions" id="divisions"></div>
-      </section>
-
-      <section class="card" id="stakes-card">
-        <div class="card-head">
-          <h2 id="stakes-title">What's at stake</h2>
-          <p class="muted" id="stakes-sub"></p>
-        </div>
-        <div class="stakes" id="stakes"></div>
-      </section>
-
-      <section class="card" id="rooting-card">
-        <div class="card-head">
-          <h2 id="rooting-title">Rooting guide</h2>
-          <p class="muted" id="rooting-sub"></p>
-        </div>
-        <div id="rooting"></div>
+        <div class="nfl" id="nfl"></div>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <h2 id="seeds-title">Seed odds</h2>
-          <p class="muted" id="seeds-sub"></p>
+          <h2>Seeds</h2>
+          <p class="muted">From the final regular-season standings, with how each tie was broken.</p>
         </div>
-        <div class="table-scroll"><table class="table heat" id="seeds"></table></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2>Remaining schedule</h2>
-          <p class="muted">Opponent and their current record. Darker = stronger opponent (season scoring average). SOS ranks schedules from hardest (1) to easiest.</p>
-        </div>
-        <div class="table-scroll"><table class="table sched" id="schedule"></table></div>
+        <ol class="seeds" id="seeds"></ol>
       </section>
 
       <section class="fineprint muted" id="notes"></section>
     </div>
   </div>
+
+  <dialog class="matchup" id="matchup" aria-labelledby="matchup-title">
+    <div class="dhead">
+      <h2 class="title" id="matchup-title"></h2>
+      <button type="button" class="btn" id="close-matchup" aria-label="Close">✕</button>
+    </div>
+    <div class="body"></div>
+  </dialog>
 
   <script type="module" src="js/app.js"></script>
 </body>

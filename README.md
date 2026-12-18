@@ -1,16 +1,14 @@
-# Playoff Race
+# Playoffs
 
-A static page that tracks the playoff race for our fantasy league, using live data from the Sleeper API. There's no build step or backend (an optional script bundles it into one file, see below).
+A static page that tracks our fantasy league's post-season live, using the Sleeper API. The league runs its own brackets, which Sleeper can't model, so the page works them out itself. There's no build step or backend (an optional script bundles it into one file, see below).
 
-- **Playoff picture:** current seeds, records, division record, breakdown (all-play), form, projected wins, and odds to win the division, get the bye, and make the playoffs.
-- **If the season ended today:** week-15 bracket.
-- **Division standings:** games back, plus odds of winning and of finishing last.
-- **What's at stake:** each team's playoff odds with a win vs. a loss this week.
-- **Rooting guide:** pick your team to see who to cheer for in every game.
-- **Shit Bowl:** a toggle switches every section to the inverse race (worst teams get in, inverse tiebreakers). A team can be in both.
-- **Seed odds** heatmap and **remaining schedule** with strength of schedule.
+- **Three brackets:** the Playoffs (7 teams, seed 1 on a bye, re-seeded after the wild-card round), the Shit Bowl (the mirror image, where losing advances) and the Mediocre Bowl (the two teams in neither, best of three).
+- **Live scores:** every matchup shows Sleeper's points, a live projection and how many players are still to play. While an NFL game is on, the page pulls from Sleeper every minute by itself (every 5 minutes otherwise).
+- **Matchup breakdown:** select a matchup for both lineups player by player: points, projection, stat line, injury tag and the state of each player's NFL game, with the bench below.
+- **This week's NFL games:** kickoff times, live clocks and scores.
+- **Seeds:** the final regular-season seeding and how each tie was broken.
 
-Seeding and tiebreakers follow the league constitution (Art. VI), updated for the 7-team format: 4 division winners plus 3 wild cards, and only the #1 seed gets a bye. League-specific overrides live in [`js/config.js`](js/config.js).
+Seeding and tiebreakers follow the league constitution (Art. VI) and the 2026 format: 4 division winners plus 3 wild cards, weeks 15–17. The format lives in [`js/config.js`](js/config.js). Add `?weeks=12,13,14` to replay the brackets over other weeks, to preview how finished rounds look.
 
 ## Run locally
 
@@ -38,7 +36,7 @@ This writes `dist/playoff-race.html` (or pass an output path: `node build.mjs ..
 
 ## On tlgffl.pages.dev
 
-The tracker is also served at https://tlgffl.pages.dev/playoff-picture/, inside the league record book ([shmauk/tlgffl](https://github.com/shmauk/tlgffl)). There it uses the record book's page shell and shows team names only, never Sleeper display names or avatars (the record book never publishes managers' identities).
+The page is built to also be served at https://tlgffl.pages.dev/playoff-picture/, inside the league record book ([shmauk/tlgffl](https://github.com/shmauk/tlgffl)), once the pull request adding it there is merged. There it uses the record book's page shell and shows team names only, never Sleeper display names or avatars (the record book never publishes managers' identities).
 
 `node build.mjs --embed <dir>` writes the files that page uses (the modules, the scoped stylesheet and `body.html`, the markup) into tlgffl's `src/playoff-race/`. The **Sync to tlgffl** workflow (`.github/workflows/sync-tlgffl.yml`) does that on every push to `main` that changes the tracker, then opens a pull request on tlgffl (or updates the open one). A tlgffl maintainer merges it like any other change.
 
@@ -51,9 +49,11 @@ Add it under this repo's **Settings → Secrets and variables → Actions → Ne
 
 ## Files
 
-- `js/sleeper.js`: Sleeper API adapter. It normalises the data, so another platform could be added alongside it.
-- `js/race.js`: standings, constitution tiebreakers, clinch/elimination checks, Monte Carlo simulation.
-- `js/app.js`: rendering. `css/style.css` scopes every rule under `.pr`, so the tracker can sit inside another site.
-- `js/config.js`: per-league overrides (playoff size, byes, first-round pairings).
+- `js/sleeper.js`: Sleeper API adapter for the regular season. It normalises the data, so another platform could be added alongside it.
+- `js/race.js`: standings and the constitution's tiebreakers, which give the seeds.
+- `js/bracket.js`: the three brackets, from the seeds and each week's scores.
+- `js/live.js`: live lineups, points, stat lines and projections (Sleeper), NFL game status (ESPN).
+- `js/app.js`: rendering and the once-a-minute refresh. `css/style.css` scopes every rule under `.pr`, so the page can sit inside another site.
+- `js/config.js`: the league's bracket format.
 - `build.mjs`: bundles everything into `dist/playoff-race.html`, or with `--embed` writes the files for tlgffl.
 - `.github/workflows/sync-tlgffl.yml`: keeps tlgffl's copy up to date by pull request.

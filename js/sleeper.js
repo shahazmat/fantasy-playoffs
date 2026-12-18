@@ -5,7 +5,10 @@
 // {
 //   platform, id, name, season, status,
 //   regularSeasonWeeks: [startWeek..endWeek],
-//   lastFinalWeek,          // last week whose results count
+//   lastFinalWeek,          // last regular-season week whose results count
+//   lastScoredWeek,         // Sleeper's official scoring is final through this week
+//   scoring,                // { stat: points } (Sleeper scoring_settings)
+//   rosterPositions,        // ['QB', 'RB', ..., 'BN']
 //   liveWeek,               // week currently being played (or null)
 //   medianGame,             // true if teams also play the weekly median
 //   divisions: [{ id, name }],
@@ -17,7 +20,7 @@
 
 const API = 'https://api.sleeper.app/v1';
 
-async function get(path) {
+export async function get(path) {
   const res = await fetch(API + path);
   if (!res.ok) throw new Error(`Sleeper request failed (${res.status}) for ${path}`);
   return res.json();
@@ -115,6 +118,9 @@ export async function loadSleeperLeague(leagueId) {
     avatar: league.avatar ? `https://sleepercdn.com/avatars/thumbs/${league.avatar}` : null,
     regularSeasonWeeks,
     lastFinalWeek,
+    lastScoredWeek: s.last_scored_leg || 0, // Sleeper's official scoring is final through this week
+    scoring: league.scoring_settings || {},
+    rosterPositions: league.roster_positions || [],
     liveWeek,
     medianGame: !!s.league_average_match,
     divisions,
